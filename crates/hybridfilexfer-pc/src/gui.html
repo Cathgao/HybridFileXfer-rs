@@ -458,7 +458,7 @@
     </div>
     <div class="file-list">
       <table>
-        <thead><tr><th style="width:32px;text-align:center"><input type="checkbox" onclick="toggleAll('local', this.checked)" /></th><th>名称</th><th style="width:100px;text-align:right">大小</th></tr></thead>
+        <thead><tr><th style="width:32px;text-align:center"><input type="checkbox" id="localSelectAll" onclick="toggleAll('local', this.checked)" /></th><th>名称</th><th style="width:100px;text-align:right">大小</th></tr></thead>
         <tbody id="localBody"></tbody>
       </table>
     </div>
@@ -485,7 +485,7 @@
     </div>
     <div class="file-list">
       <table>
-        <thead><tr><th style="width:32px;text-align:center"><input type="checkbox" onclick="toggleAll('remote', this.checked)" /></th><th>名称</th><th style="width:100px;text-align:right">大小</th></tr></thead>
+        <thead><tr><th style="width:32px;text-align:center"><input type="checkbox" id="remoteSelectAll" onclick="toggleAll('remote', this.checked)" /></th><th>名称</th><th style="width:100px;text-align:right">大小</th></tr></thead>
         <tbody id="remoteBody"></tbody>
       </table>
     </div>
@@ -809,7 +809,14 @@ function toggleAll(side, checked) {
 
 function updateSelInfo(side) {
   const n = state[side].selected.size;
+  const total = state[side].entries.length;
   el(side + 'SelInfo').textContent = n ? `已选 ${n} 项` : '未选择';
+  const chkAll = el(side + 'SelectAll');
+  if (chkAll) {
+    chkAll.checked = total > 0 && n === total;
+    chkAll.indeterminate = n > 0 && n < total;
+    chkAll.disabled = total === 0;
+  }
 }
 
 function localUp() { if (state.local.parent) loadLocal(state.local.parent); }
