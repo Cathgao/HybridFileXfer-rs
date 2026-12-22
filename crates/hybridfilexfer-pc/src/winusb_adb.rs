@@ -10,6 +10,24 @@
 //! - Decoupled USB RX thread -> bounded recycled buffer pool -> disk writer thread,
 //!   eliminating disk write stalls from the USB receive loop.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Extracts the top-level basename from a local or remote source path string.
+pub fn source_basename(src: &str) -> Option<&str> {
+    let trimmed = src.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.rsplit(['/', '\\']).next()?;
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 #[cfg(not(windows))]
 pub fn run_winusb_push_or_pull(
     _is_push: bool,
@@ -78,7 +96,7 @@ mod imp {
     };
     use hybridfilexfer_core::resume::{
         cleanup_meta, decode_resume_query, decode_resume_resp, encode_resume_query,
-        encode_resume_resp, inspect_resume_states, part_path, IntervalSet, ResumeMeta,
+        encode_resume_resp, inspect_resume_states, meta_path, part_path, IntervalSet, ResumeMeta,
     };
     use hybridfilexfer_core::scheduler::{
         collect_resume_candidates, safe_join, walk_sources, ChunkJob, ResumeMap, WorkItem,
@@ -2609,6 +2627,19 @@ mod imp {
         usb.send_msg(A_WRTE, ctrl_local, ctrl_remote, &frame)
     }
 
+    fn pull_dest_has_any_existing(dest_root: &Path, sources: &[String]) -> bool {
+        for src in sources {
+            let Some(name) = super::source_basename(src) else {
+                return true;
+            };
+            let target = dest_root.join(name);
+            if target.exists() || part_path(&target).exists() || meta_path(&target).exists() {
+                return true;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn run_winusb_push_or_pull_with_stats(
         is_push: bool,
@@ -2706,9 +2737,24 @@ mod imp {
         };
         let data_local_base = ctrl_local + 1;
 
+        // Skip CAP_RESUME when overwriting, or on PULL when none of the target basenames
+        // exist locally yet (prevents the Android daemon from recursively stat()ing large
+        // small-file trees before TransferReady, even on older APKs).
+        let negotiate_resume = if overwrite {
+            false
+        } else if !is_push {
+            pull_dest_has_any_existing(Path::new(dest), sources)
+        } else {
+            true
+        };
+        let hello_caps = if negotiate_resume {
+            CAPS_DEFAULT
+        } else {
+            CAPS_DEFAULT & !CAP_RESUME
+        };
         let hello = ClientHello {
             version: PROTOCOL_VERSION,
-            caps: CAPS_DEFAULT,
+            caps: hello_caps,
             storage_type,
             checksum_mode,
             token: token.to_string(),

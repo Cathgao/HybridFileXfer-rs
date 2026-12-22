@@ -9,6 +9,9 @@ use crate::sys_io::{file_mode, file_mtime_ms};
 
 pub type ResumeMap = HashMap<String, FileResumeState>;
 pub const MAX_RESUME_CANDIDATES: usize = 4096;
+/// Upper bound on total directory entries / files stat'd during pre-transfer resume
+/// discovery so folders packed with tens of thousands of small files never stall startup.
+pub const MAX_RESUME_SCAN_ENTRIES: usize = 8192;
 
 pub const MIN_CHUNK_SIZE: u64 = 256 * 1024;
 pub const MAX_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
@@ -439,13 +442,15 @@ impl WorkQueue {
 }
 
 /// Walks `sources` to collect large-file resume candidates (`size > DEFAULT_SMALL_FILE_THRESHOLD`)
-/// capped at `max_entries`.
+/// capped at `max_entries` candidates and `MAX_RESUME_SCAN_ENTRIES` total stat'd entries.
 pub fn collect_resume_candidates(sources: &[PathBuf], max_entries: usize) -> Vec<ResumeCandidate> {
     let mut out = Vec::new();
+    let mut scanned = 0usize;
     for src in sources {
-        if out.len() >= max_entries {
+        if out.len() >= max_entries || scanned >= MAX_RESUME_SCAN_ENTRIES {
             break;
         }
+        scanned += 1;
         let Ok(meta) = fs::symlink_metadata(src) else {
             continue;
         };
@@ -456,7 +461,7 @@ pub fn collect_resume_candidates(sources: &[PathBuf], max_entries: usize) -> Vec
             continue;
         };
         if meta.is_dir() {
-            collect_resume_dir(src, &name, max_entries, &mut out);
+            collect_resume_dir(src, &name, max_entries, &mut scanned, &mut out);
         } else if meta.is_file() && meta.len() > DEFAULT_SMALL_FILE_THRESHOLD {
             out.push(ResumeCandidate {
                 rel_path: name,
@@ -468,14 +473,21 @@ pub fn collect_resume_candidates(sources: &[PathBuf], max_entries: usize) -> Vec
     out
 }
 
-fn collect_resume_dir(dir: &Path, rel_prefix: &str, max_entries: usize, out: &mut Vec<ResumeCandidate>) {
+fn collect_resume_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    max_entries: usize,
+    scanned: &mut usize,
+    out: &mut Vec<ResumeCandidate>,
+) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
-        if out.len() >= max_entries {
+        if out.len() >= max_entries || *scanned >= MAX_RESUME_SCAN_ENTRIES {
             return;
         }
+        *scanned += 1;
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -485,7 +497,7 @@ fn collect_resume_dir(dir: &Path, rel_prefix: &str, max_entries: usize, out: &mu
         let path = entry.path();
         let rel = format!("{rel_prefix}/{}", entry.file_name().to_string_lossy());
         if ft.is_dir() {
-            collect_resume_dir(&path, &rel, max_entries, out);
+            collect_resume_dir(&path, &rel, max_entries, scanned, out);
         } else if ft.is_file() {
             if let Ok(meta) = entry.metadata() {
                 if meta.len() > DEFAULT_SMALL_FILE_THRESHOLD {
