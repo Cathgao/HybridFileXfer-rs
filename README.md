@@ -5,6 +5,7 @@
 ## 目录结构
 
 - `docs/PROTOCOL_V2.md` — HFX2 协议规范
+- `docs/BENCHMARKS.md` — 真机与回环压测记录（Xiaomi 15 Pro + Windows，双轨最高 `408.31 MB/s`）
 - `crates/hybridfilexfer-core` — 共享传输内核（协议编解码、动态分片工作窃取、`sendfile`/`MSG_MORE`/`pwrite`、`SMALL_PACK` 小文件打包、`SSD/HDD` 自适应写盘）
 - `crates/hybridfilexfer-daemon` — 服务端守护进程（PC/Linux 或 Android Shizuku/Root 原生进程，数据面零 Binder IPC）
 - `crates/hybridfilexfer-pc` — PC 端 CLI 客户端（含多通道连接、推送/拉取、目录管理、基准压测）
