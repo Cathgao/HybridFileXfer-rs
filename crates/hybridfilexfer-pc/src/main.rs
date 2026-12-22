@@ -19,12 +19,14 @@ use hybridfilexfer_core::stats::{format_bytes, format_speed, TransferStats};
 use hybridfilexfer_core::sys_io::{tune_ctrl_socket, tune_data_socket, DEFAULT_SOCKET_BUF_BYTES};
 use hybridfilexfer_core::transfer::{run_receiver, run_sender, DataChannel};
 
+mod winusb_adb;
+
 fn print_usage() {
     println!(
         "hybridfilexfer-pc (HybridFileXfer-rs CLI)\n\
          Usage:\n\
-         \thybridfilexfer-pc push --ctrl ADDR:PORT [--channels A,B] [--streams 2] [--usb-mode adb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <SRC>... <REMOTE_DEST>\n\
-         \thybridfilexfer-pc pull --ctrl ADDR:PORT [--channels A,B] [--streams 2] [--usb-mode adb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <REMOTE_SRC>... <LOCAL_DEST>\n\
+         \thybridfilexfer-pc push [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <SRC>... <REMOTE_DEST>\n\
+         \thybridfilexfer-pc pull [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <REMOTE_SRC>... <LOCAL_DEST>\n\
          \thybridfilexfer-pc ls   --ctrl ADDR:PORT [--token TOK] [REMOTE_DIR]\n\
          \thybridfilexfer-pc adb-forward [--port {DEFAULT_PORT}] [--device ID] [--adb-port PORT]\n\
          \thybridfilexfer-pc bench [--channels 2] [--size-mb 256] [--small-files 200] [--storage ssd|hdd] [--checksum none|fast32]"
@@ -34,14 +36,16 @@ fn print_usage() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsbMode {
     Adb,
+    WinUsb,
     Rndis,
 }
 
 fn parse_usb_mode(s: &str) -> Result<UsbMode, String> {
     match s.to_ascii_lowercase().as_str() {
         "adb" => Ok(UsbMode::Adb),
+        "winusb" => Ok(UsbMode::WinUsb),
         "rndis" => Ok(UsbMode::Rndis),
-        _ => Err(format!("invalid --usb-mode: {s} (expected adb or rndis)")),
+        _ => Err(format!("invalid --usb-mode: {s} (expected adb, winusb, or rndis)")),
     }
 }
 
@@ -282,30 +286,11 @@ fn spawn_progress_reporter(stats: Arc<TransferStats>) -> (Arc<std::sync::atomic:
     (stop, handle)
 }
 
-fn print_final_stats(title: &str, stats: &TransferStats) {
-    let snap = stats.snapshot();
-    println!(
-        "{title}: {} in {:.2}s ({} avg, {} files, {} dirs)",
-        format_bytes(snap.total_bytes),
-        snap.elapsed.as_secs_f64(),
-        format_speed(snap.avg_bps),
-        snap.total_files,
-        snap.total_dirs
-    );
-    for c in &snap.channels {
-        println!(
-            "  - {}: {} ({} chunks)",
-            c.label,
-            format_bytes(c.bytes),
-            c.chunks
-        );
-    }
-}
-
 fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
     let mut ctrl_addr = String::new();
     let mut channels_arg = String::new();
     let mut streams_per_channel = 2usize;
+    let mut usb_streams = 4usize;
     let mut usb_mode = UsbMode::Adb;
     let mut device: Option<String> = None;
     let mut adb_port: Option<u16> = None;
@@ -335,6 +320,17 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --streams value")?;
                 if streams_per_channel == 0 || streams_per_channel > 16 {
                     return Err("--streams must be between 1 and 16".into());
+                }
+            }
+            "--usb-streams" => {
+                i += 1;
+                usb_streams = args
+                    .get(i)
+                    .ok_or("missing --usb-streams value")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --usb-streams value")?;
+                if usb_streams == 0 || usb_streams > 16 {
+                    return Err("--usb-streams must be between 1 and 16".into());
                 }
             }
             "--usb-mode" => {
@@ -395,6 +391,21 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
             .collect()
     };
 
+    if usb_mode == UsbMode::WinUsb {
+        return winusb_adb::run_winusb_push_or_pull(
+            is_push,
+            &channel_addrs,
+            streams_per_channel,
+            usb_streams,
+            daemon_port,
+            &sources,
+            &dest,
+            storage_type,
+            checksum_mode,
+            &token,
+        );
+    }
+
     // Optional (non-default) RNDIS USB tethering mode; automatically restores original USB mode on exit/error.
     let _usb_guard = if usb_mode == UsbMode::Rndis {
         eprintln!("enabling optional USB RNDIS tethering via adb...");
@@ -445,6 +456,7 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
     } else {
         run_receiver(chans, PathBuf::from(dest), storage_type, Arc::clone(&stats))
     };
+    let final_snap = stats.snapshot();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = reporter.join();
 
@@ -454,7 +466,7 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
         }
     }
     res.map_err(|e| format!("transfer failed: {e}"))?;
-    print_final_stats(if is_push { "PUSH done" } else { "PULL done" }, &stats);
+    print_snapshot(if is_push { "PUSH done" } else { "PULL done" }, &final_snap);
     Ok(())
 }
 
@@ -751,6 +763,7 @@ mod tests {
     #[test]
     fn parse_usb_mode_defaults_and_rejects_unknown() {
         assert_eq!(parse_usb_mode("adb").unwrap(), UsbMode::Adb);
+        assert_eq!(parse_usb_mode("winusb").unwrap(), UsbMode::WinUsb);
         assert_eq!(parse_usb_mode("RNDIS").unwrap(), UsbMode::Rndis);
         assert!(parse_usb_mode("ncm").is_err());
     }

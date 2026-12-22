@@ -12,8 +12,9 @@ pub fn tune_ctrl_socket(stream: &TcpStream) {
 }
 
 pub fn tune_data_socket(stream: &TcpStream, buf_size: usize) {
-    // Keep Nagle enabled on bulk data channels; sender additionally uses MSG_MORE on Unix.
-    let _ = stream.set_nodelay(false);
+    // On Unix, keep Nagle enabled (sender uses MSG_MORE). On Windows, disable Nagle to avoid
+    // delayed-ACK stalls around frame headers since there is no MSG_MORE flag.
+    let _ = stream.set_nodelay(cfg!(windows));
     set_keepalive(stream);
     set_socket_buffers(stream, buf_size);
 }
@@ -61,7 +62,29 @@ fn set_socket_buffers(stream: &TcpStream, buf_size: usize) {
 }
 
 #[cfg(windows)]
-fn set_socket_buffers(_stream: &TcpStream, _buf_size: usize) {}
+fn set_socket_buffers(stream: &TcpStream, buf_size: usize) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    let sock = stream.as_raw_socket() as usize;
+    let val = buf_size.min(i32::MAX as usize) as i32;
+    let bytes = val.to_ne_bytes();
+    unsafe {
+        let _ = setsockopt(sock, SOL_SOCKET, SO_SNDBUF, bytes.as_ptr(), 4);
+        let _ = setsockopt(sock, SOL_SOCKET, SO_RCVBUF, bytes.as_ptr(), 4);
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn fadvise_sequential(file: &File, offset: u64, len: u64) {
@@ -170,18 +193,38 @@ pub fn send_header_and_file_chunk(
     offset: u64,
     len: usize,
 ) -> io::Result<()> {
-    stream.write_all(header)?;
-    let mut buf = vec![0u8; len.min(1024 * 1024)];
-    let mut cur = offset;
-    let mut remaining = len;
-    while remaining > 0 {
-        let want = remaining.min(buf.len());
-        read_at_all(file, cur, &mut buf[..want])?;
-        stream.write_all(&buf[..want])?;
-        cur += want as u64;
-        remaining -= want;
+    use std::cell::RefCell;
+    const BUF_CAP: usize = 4 * 1024 * 1024;
+    thread_local! {
+        static TX_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
     }
-    Ok(())
+    TX_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < BUF_CAP {
+            buf.resize(BUF_CAP, 0);
+        }
+        let mut cur = offset;
+        let mut remaining = len;
+
+        // Coalesce 24-byte header + first file slice into a single send() syscall.
+        let first_want = remaining.min(BUF_CAP - DATA_HEADER_SIZE);
+        buf[..DATA_HEADER_SIZE].copy_from_slice(header);
+        if first_want > 0 {
+            read_at_all(file, cur, &mut buf[DATA_HEADER_SIZE..DATA_HEADER_SIZE + first_want])?;
+            cur += first_want as u64;
+            remaining -= first_want;
+        }
+        stream.write_all(&buf[..DATA_HEADER_SIZE + first_want])?;
+
+        while remaining > 0 {
+            let want = remaining.min(BUF_CAP);
+            read_at_all(file, cur, &mut buf[..want])?;
+            stream.write_all(&buf[..want])?;
+            cur += want as u64;
+            remaining -= want;
+        }
+        Ok(())
+    })
 }
 
 /// Sends a frame header followed by an in-memory payload slice using MSG_MORE when available.
@@ -241,11 +284,17 @@ pub fn send_header_and_slice(
     header: &[u8; DATA_HEADER_SIZE],
     payload: &[u8],
 ) -> io::Result<()> {
-    stream.write_all(header)?;
-    if !payload.is_empty() {
-        stream.write_all(payload)?;
+    if payload.is_empty() {
+        return stream.write_all(header);
     }
-    Ok(())
+    if payload.len() <= 256 * 1024 {
+        let mut combined = Vec::with_capacity(DATA_HEADER_SIZE + payload.len());
+        combined.extend_from_slice(header);
+        combined.extend_from_slice(payload);
+        return stream.write_all(&combined);
+    }
+    stream.write_all(header)?;
+    stream.write_all(payload)
 }
 
 #[cfg(unix)]
