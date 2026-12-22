@@ -1,5 +1,7 @@
 # HybridFileXfer-rs
 
+### 原项目： [weixiansen574/HybridFileXfer](https://github.com/weixiansen574/HybridFileXfer)
+
 新一代多轨快传（HybridFileXfer）Rust 内核与工具集，使用 **HFX2** 零拷贝二进制协议。
 
 本项目的最终交付产物为两个文件：
@@ -8,7 +10,6 @@
 
 ## 目录结构
 
-- `.github/workflows/release.yml` — 推送 `v*` 标签时自动构建并发布 GitHub Release
 - `android/` — Android 客户端工程与 APK 打包脚本（`build_apk.sh`）
   - `android/app/` — Java 源码、`AndroidManifest.xml` 与资源
 - `crates/hybridfilexfer-core` — 共享传输内核（HFX2 协议编解码、动态分片工作窃取、`sendfile`/`MSG_MORE`/`pwrite`、`SMALL_PACK` 小文件打包、`SSD/HDD` 自适应写盘）
@@ -16,7 +17,7 @@
 - `crates/hybridfilexfer-pc` — PC 端应用（`hybridfilexfer-pc.exe`，包含 CLI、内置 Web GUI、Windows WinUSB 直连 ADB 传输）
 - `scripts/build.sh` — 本地一键构建脚本，将 Release APK 与 Windows `.exe` 输出到 `dist/`
 - `docs/PROTOCOL_V2.md` — HFX2 协议规范
-- `docs/BENCHMARKS.md` — 真机与回环压测记录（Xiaomi 15 Pro + Windows，双轨最高 `408.31 MB/s`）
+- `docs/BENCHMARKS.md` — 真机与回环压测记录（Xiaomi 15 Pro + Windows）
 
 ## 本地构建
 
