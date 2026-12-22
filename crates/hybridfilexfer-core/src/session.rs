@@ -6,11 +6,16 @@ use std::sync::Arc;
 
 use crate::protocol::{
     get_str_u32, put_str_u32, read_ctrl_frame, write_ctrl_frame, ChecksumMode, ControlOp,
-    FileEntry, StorageType,
+    FileEntry, StorageType, CAP_RESUME,
 };
+use crate::resume::{
+    decode_resume_query, decode_resume_resp, encode_resume_query, encode_resume_resp,
+    inspect_resume_states,
+};
+use crate::scheduler::{collect_resume_candidates, ResumeMap, MAX_RESUME_CANDIDATES};
 use crate::stats::TransferStats;
 use crate::sys_io::file_mtime_ms;
-use crate::transfer::{run_receiver, run_sender, DataChannel};
+use crate::transfer::{run_receiver, run_sender_with_resume, DataChannel};
 
 pub fn encode_list_dir_resp(entries: &[FileEntry]) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(4 + entries.len() * 32);
@@ -128,6 +133,59 @@ pub fn decode_transfer_done(buf: &[u8]) -> io::Result<(u64, u64, Option<String>)
     }
 }
 
+/// Client-side helper: queries the server for resumable `.part` / completed states before PUSH.
+pub fn client_query_push_resume(
+    ctrl: &mut TcpStream,
+    sources: &[PathBuf],
+    dest_dir: &str,
+) -> io::Result<ResumeMap> {
+    let candidates = collect_resume_candidates(sources, MAX_RESUME_CANDIDATES);
+    if candidates.is_empty() {
+        return Ok(ResumeMap::new());
+    }
+    let req = encode_resume_query(dest_dir, &candidates)?;
+    write_ctrl_frame(ctrl, ControlOp::ResumeQuery, &req)?;
+    let (op, payload) = read_ctrl_frame(ctrl)?;
+    if op != ControlOp::ResumeResp {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected ResumeResp, got {op:?}"),
+        ));
+    }
+    let states = decode_resume_resp(&payload)?;
+    let mut map = ResumeMap::new();
+    for (cand, st) in candidates.into_iter().zip(states.into_iter()) {
+        map.insert(cand.rel_path, st);
+    }
+    Ok(map)
+}
+
+/// Client-side helper: waits for `TransferReady` during PULL while answering any `ResumeQuery`
+/// sent by the server so the sender can skip already-received byte ranges.
+pub fn client_await_pull_ready(ctrl: &mut TcpStream, dest_root: &Path) -> io::Result<()> {
+    loop {
+        let (op, payload) = read_ctrl_frame(ctrl)?;
+        match op {
+            ControlOp::ResumeQuery => {
+                let (_dir, candidates) = decode_resume_query(&payload)?;
+                let states = inspect_resume_states(dest_root, &candidates);
+                let resp = encode_resume_resp(&states)?;
+                write_ctrl_frame(ctrl, ControlOp::ResumeResp, &resp)?;
+            }
+            ControlOp::TransferReady => return Ok(()),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "server not ready: {other:?} {}",
+                        String::from_utf8_lossy(&payload)
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 /// Server-side loop handling one connected client session until Shutdown or disconnect.
 /// For each transfer, `data_channels` are temporarily borrowed from the caller's pool.
 pub fn serve_session(
@@ -136,6 +194,17 @@ pub fn serve_session(
     root_dir: &Path,
     storage_type: StorageType,
     checksum_mode: ChecksumMode,
+) -> io::Result<()> {
+    serve_session_with_caps(ctrl, data_channels, root_dir, storage_type, checksum_mode, CAP_RESUME)
+}
+
+pub fn serve_session_with_caps(
+    ctrl: &mut TcpStream,
+    data_channels: &mut Option<Vec<DataChannel>>,
+    root_dir: &Path,
+    storage_type: StorageType,
+    checksum_mode: ChecksumMode,
+    negotiated_caps: u32,
 ) -> io::Result<()> {
     loop {
         let (op, payload) = match read_ctrl_frame(ctrl) {
@@ -178,6 +247,17 @@ pub fn serve_session(
                 };
                 write_ctrl_frame(ctrl, ControlOp::BoolResp, &[u8::from(ok)])?;
             }
+            ControlOp::ResumeQuery => {
+                let (dest_dir, candidates) = decode_resume_query(&payload)?;
+                let target = if dest_dir.is_empty() {
+                    root_dir.to_path_buf()
+                } else {
+                    PathBuf::from(dest_dir)
+                };
+                let states = inspect_resume_states(&target, &candidates);
+                let resp = encode_resume_resp(&states)?;
+                write_ctrl_frame(ctrl, ControlOp::ResumeResp, &resp)?;
+            }
             ControlOp::RequestPush => {
                 let dest_dir = decode_push_request(&payload)?;
                 let chans = data_channels.take().ok_or_else(|| {
@@ -212,8 +292,29 @@ pub fn serve_session(
                 })?;
                 let labels: Vec<_> = chans.iter().map(|c| c.label.clone()).collect();
                 let stats = Arc::new(TransferStats::new(labels));
+
+                let mut resume_map = ResumeMap::new();
+                if (negotiated_caps & CAP_RESUME) != 0 {
+                    let candidates = collect_resume_candidates(&paths, MAX_RESUME_CANDIDATES);
+                    if !candidates.is_empty() {
+                        let q = encode_resume_query("", &candidates)?;
+                        if write_ctrl_frame(ctrl, ControlOp::ResumeQuery, &q).is_ok() {
+                            if let Ok((ControlOp::ResumeResp, resp_payload)) = read_ctrl_frame(ctrl)
+                            {
+                                if let Ok(states) = decode_resume_resp(&resp_payload) {
+                                    for (cand, st) in candidates.into_iter().zip(states.into_iter())
+                                    {
+                                        resume_map.insert(cand.rel_path, st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 write_ctrl_frame(ctrl, ControlOp::TransferReady, &[])?;
-                let res = run_sender(chans, paths, checksum_mode, Arc::clone(&stats));
+                let res =
+                    run_sender_with_resume(chans, paths, checksum_mode, Arc::clone(&stats), None, resume_map);
                 let snap = stats.snapshot();
                 let done_payload = match &res {
                     Ok(()) => encode_transfer_done(

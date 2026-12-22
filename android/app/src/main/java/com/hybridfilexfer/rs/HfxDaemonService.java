@@ -26,7 +26,7 @@ public class HfxDaemonService extends Service {
 
     private static final String CHANNEL_ID = "hfx_daemon_channel";
     private static final int NOTIF_ID = 5741;
-    private static final int MAX_LOG_LINES = 120;
+    private static final int MAX_LOG_LINES = 400;
 
     public interface Listener {
         void onStateChanged(boolean running, String summary, String logs);

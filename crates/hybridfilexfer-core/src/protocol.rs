@@ -11,7 +11,7 @@ pub const CAP_SENDFILE: u32 = 1 << 0;
 pub const CAP_SMALL_PACK: u32 = 1 << 1;
 pub const CAP_CHECKSUM: u32 = 1 << 2;
 pub const CAP_RESUME: u32 = 1 << 3;
-pub const CAPS_DEFAULT: u32 = CAP_SENDFILE | CAP_SMALL_PACK | CAP_CHECKSUM;
+pub const CAPS_DEFAULT: u32 = CAP_SENDFILE | CAP_SMALL_PACK | CAP_CHECKSUM | CAP_RESUME;
 
 pub const FLAG_LAST_CHUNK: u8 = 1 << 0;
 pub const FLAG_HAS_CHECKSUM: u8 = 1 << 1;
@@ -121,6 +121,8 @@ pub enum ControlOp {
     RequestPull = 0x11,
     TransferReady = 0x12,
     TransferDone = 0x13,
+    ResumeQuery = 0x14,
+    ResumeResp = 0x15,
     Error = 0x7F,
     Shutdown = 0xFF,
 }
@@ -139,6 +141,8 @@ impl ControlOp {
             0x11 => Ok(Self::RequestPull),
             0x12 => Ok(Self::TransferReady),
             0x13 => Ok(Self::TransferDone),
+            0x14 => Ok(Self::ResumeQuery),
+            0x15 => Ok(Self::ResumeResp),
             0x7F => Ok(Self::Error),
             0xFF => Ok(Self::Shutdown),
             _ => Err(io::Error::new(

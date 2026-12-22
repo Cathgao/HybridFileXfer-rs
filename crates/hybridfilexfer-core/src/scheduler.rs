@@ -1,10 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
+use crate::resume::{missing_ranges, FileResumeState, ResumeCandidate};
 use crate::sys_io::{file_mode, file_mtime_ms};
+
+pub type ResumeMap = HashMap<String, FileResumeState>;
+pub const MAX_RESUME_CANDIDATES: usize = 4096;
 
 pub const MIN_CHUNK_SIZE: u64 = 256 * 1024;
 pub const MAX_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
@@ -56,7 +60,7 @@ pub enum WorkItem {
 
 struct ActiveLargeFile {
     meta: FileMetaJob,
-    next_offset: u64,
+    remaining_ranges: VecDeque<(u64, u64)>,
 }
 
 struct QueueState {
@@ -64,12 +68,20 @@ struct QueueState {
     empty_files: VecDeque<FileMetaJob>,
     small_files: VecDeque<SmallFileJob>,
     large_files: VecDeque<ActiveLargeFile>,
+    retry_dirs: VecDeque<Vec<DirMetaJob>>,
+    retry_empty: VecDeque<FileMetaJob>,
+    retry_small: VecDeque<Vec<SmallFileJob>>,
+    retry_chunks: VecDeque<ChunkJob>,
     remaining_large_bytes: u64,
     walk_done: bool,
     walk_error: Option<String>,
     aborted: bool,
     next_file_id: u32,
     num_channels: usize,
+    active_workers: usize,
+    in_flight_count: usize,
+    finished_files: HashSet<u32>,
+    resume_map: ResumeMap,
     small_file_threshold: u64,
     small_pack_target: u64,
 }
@@ -81,23 +93,43 @@ pub struct WorkQueue {
 
 impl WorkQueue {
     pub fn new(num_channels: usize) -> Self {
+        Self::new_with_resume(num_channels, ResumeMap::new())
+    }
+
+    pub fn new_with_resume(num_channels: usize, resume_map: ResumeMap) -> Self {
+        let nc = num_channels.max(1);
         Self {
             inner: Mutex::new(QueueState {
                 dirs: VecDeque::new(),
                 empty_files: VecDeque::new(),
                 small_files: VecDeque::new(),
                 large_files: VecDeque::new(),
+                retry_dirs: VecDeque::new(),
+                retry_empty: VecDeque::new(),
+                retry_small: VecDeque::new(),
+                retry_chunks: VecDeque::new(),
                 remaining_large_bytes: 0,
                 walk_done: false,
                 walk_error: None,
                 aborted: false,
                 next_file_id: 1,
-                num_channels: num_channels.max(1),
+                num_channels: nc,
+                active_workers: nc,
+                in_flight_count: 0,
+                finished_files: HashSet::new(),
+                resume_map,
                 small_file_threshold: DEFAULT_SMALL_FILE_THRESHOLD,
                 small_pack_target: DEFAULT_SMALL_PACK_TARGET,
             }),
             cv: Condvar::new(),
         }
+    }
+
+    /// Overrides the worker count used for failover liveness tracking (e.g. when one
+    /// WinUSB TX loop drives multiple virtual streams).
+    pub fn set_worker_count(&self, workers: usize) {
+        let mut st = self.inner.lock().unwrap();
+        st.active_workers = workers.max(1);
     }
 
     pub fn push_dir(&self, rel_path: String, mtime_ms: i64, mode: u32) {
@@ -142,9 +174,22 @@ impl WorkQueue {
             });
             self.cv.notify_one();
         } else {
+            let resume_state = st.resume_map.remove(&rel_path).unwrap_or(FileResumeState::None);
+            let remaining: VecDeque<(u64, u64)> = match resume_state {
+                FileResumeState::Complete => return,
+                FileResumeState::Partial(done) => {
+                    let miss = missing_ranges(size, &done);
+                    if miss.is_empty() {
+                        return;
+                    }
+                    miss.into_iter().collect()
+                }
+                FileResumeState::None => VecDeque::from([(0, size)]),
+            };
+            let rem_bytes: u64 = remaining.iter().map(|&(s, e)| e - s).sum();
             let file_id = st.next_file_id;
             st.next_file_id += 1;
-            st.remaining_large_bytes = st.remaining_large_bytes.saturating_add(size);
+            st.remaining_large_bytes = st.remaining_large_bytes.saturating_add(rem_bytes);
             st.large_files.push_back(ActiveLargeFile {
                 meta: FileMetaJob {
                     file_id,
@@ -154,7 +199,7 @@ impl WorkQueue {
                     mtime_ms,
                     mode,
                 },
-                next_offset: 0,
+                remaining_ranges: remaining,
             });
             self.cv.notify_all();
         }
@@ -177,6 +222,90 @@ impl WorkQueue {
 
     pub fn walk_error(&self) -> Option<String> {
         self.inner.lock().unwrap().walk_error.clone()
+    }
+
+    /// Marks one popped work item as successfully transmitted.
+    pub fn mark_item_done(&self) {
+        let mut st = self.inner.lock().unwrap();
+        st.in_flight_count = st.in_flight_count.saturating_sub(1);
+        if st.in_flight_count == 0 && st.walk_done {
+            self.cv.notify_all();
+        }
+    }
+
+    /// Marks a file_id as counted finished for stats (returns true only the first time).
+    pub fn mark_file_finished(&self, file_id: u32) -> bool {
+        self.inner.lock().unwrap().finished_files.insert(file_id)
+    }
+
+    /// Called when a worker channel disconnects: requeues the in-flight item (if any) plus
+    /// recent replay chunks from the dead channel's socket buffer, decrements worker/track
+    /// counts, and returns the number of remaining active workers.
+    pub fn requeue_worker_items(
+        &self,
+        failed: Option<WorkItem>,
+        replay_chunks: Vec<ChunkJob>,
+        lost_tracks: usize,
+    ) -> usize {
+        let mut st = self.inner.lock().unwrap();
+        st.active_workers = st.active_workers.saturating_sub(1);
+        st.num_channels = st.num_channels.saturating_sub(lost_tracks).max(1);
+
+        let mut seen_chunks: HashSet<(u32, u64, u32)> = st
+            .retry_chunks
+            .iter()
+            .map(|c| (c.meta.file_id, c.offset, c.len))
+            .collect();
+
+        if let Some(item) = failed {
+            st.in_flight_count = st.in_flight_count.saturating_sub(1);
+            match item {
+                WorkItem::DirBatch(b) => st.retry_dirs.push_front(b),
+                WorkItem::EmptyFile(m) => st.retry_empty.push_front(m),
+                WorkItem::SmallPack(p) => st.retry_small.push_front(p),
+                WorkItem::DataChunk(c) => {
+                    if seen_chunks.insert((c.meta.file_id, c.offset, c.len)) {
+                        st.remaining_large_bytes =
+                            st.remaining_large_bytes.saturating_add(c.len as u64);
+                        st.retry_chunks.push_front(c);
+                    }
+                }
+            }
+        }
+
+        // Push replay chunks in reverse order so the oldest missing chunk goes first.
+        for c in replay_chunks.into_iter().rev() {
+            if seen_chunks.insert((c.meta.file_id, c.offset, c.len)) {
+                st.remaining_large_bytes = st.remaining_large_bytes.saturating_add(c.len as u64);
+                st.retry_chunks.push_front(c);
+            }
+        }
+
+        if st.active_workers == 0 {
+            st.aborted = true;
+        }
+        self.cv.notify_all();
+        st.active_workers
+    }
+
+    /// Marks an idle worker as disconnected (no in-flight item to requeue).
+    pub fn fail_idle_worker(&self, lost_tracks: usize) -> usize {
+        self.requeue_worker_items(None, Vec::new(), lost_tracks)
+    }
+
+    /// Returns true when walking is finished, nothing is pending/retrying, and nothing is in flight.
+    pub fn all_done(&self) -> bool {
+        let st = self.inner.lock().unwrap();
+        st.walk_done
+            && st.in_flight_count == 0
+            && st.dirs.is_empty()
+            && st.empty_files.is_empty()
+            && st.small_files.is_empty()
+            && st.large_files.is_empty()
+            && st.retry_dirs.is_empty()
+            && st.retry_empty.is_empty()
+            && st.retry_small.is_empty()
+            && st.retry_chunks.is_empty()
     }
 
     /// Adaptive chunk size: targets ~150ms per chunk for channel `ema_bps`,
@@ -205,15 +334,37 @@ impl WorkQueue {
                 return None;
             }
 
+            // 0. Always drain failover retry queues first so surviving channels recover gaps promptly.
+            if let Some(batch) = st.retry_dirs.pop_front() {
+                st.in_flight_count += 1;
+                return Some(WorkItem::DirBatch(batch));
+            }
+            if let Some(empty) = st.retry_empty.pop_front() {
+                st.in_flight_count += 1;
+                return Some(WorkItem::EmptyFile(empty));
+            }
+            if let Some(chunk) = st.retry_chunks.pop_front() {
+                st.remaining_large_bytes =
+                    st.remaining_large_bytes.saturating_sub(chunk.len as u64);
+                st.in_flight_count += 1;
+                return Some(WorkItem::DataChunk(chunk));
+            }
+            if let Some(pack) = st.retry_small.pop_front() {
+                st.in_flight_count += 1;
+                return Some(WorkItem::SmallPack(pack));
+            }
+
             // 1. Prioritize directories so receivers create hierarchy early.
             if !st.dirs.is_empty() && (st.dirs.len() >= DEFAULT_DIR_BATCH_SIZE || st.walk_done || st.large_files.is_empty()) {
                 let take = st.dirs.len().min(DEFAULT_DIR_BATCH_SIZE);
                 let batch: Vec<_> = st.dirs.drain(..take).collect();
+                st.in_flight_count += 1;
                 return Some(WorkItem::DirBatch(batch));
             }
 
             // 2. Drain empty files immediately (zero payload).
             if let Some(empty) = st.empty_files.pop_front() {
+                st.in_flight_count += 1;
                 return Some(WorkItem::EmptyFile(empty));
             }
 
@@ -225,18 +376,23 @@ impl WorkQueue {
                     st.num_channels,
                 );
                 let mut front = st.large_files.pop_front().unwrap();
-                let remaining_in_file = front.meta.size - front.next_offset;
-                let len = remaining_in_file.min(chunk_sz);
-                let offset = front.next_offset;
-                front.next_offset += len;
+                let (range_start, range_end) = front.remaining_ranges.pop_front().unwrap();
+                let remaining_in_range = range_end - range_start;
+                let len = remaining_in_range.min(chunk_sz);
+                let offset = range_start;
+                let next_start = range_start + len;
+                if next_start < range_end {
+                    front.remaining_ranges.push_front((next_start, range_end));
+                }
                 st.remaining_large_bytes = st.remaining_large_bytes.saturating_sub(len);
-                let is_last_chunk = front.next_offset >= front.meta.size;
+                let is_last_chunk = front.remaining_ranges.is_empty();
                 let meta = front.meta.clone();
                 if !is_last_chunk {
                     // Put back at front for contiguous multi-track chunk numbering,
                     // while all channels share the same file_id concurrently.
                     st.large_files.push_front(front);
                 }
+                st.in_flight_count += 1;
                 return Some(WorkItem::DataChunk(ChunkJob {
                     meta,
                     offset,
@@ -260,20 +416,86 @@ impl WorkQueue {
                         break;
                     }
                 }
+                st.in_flight_count += 1;
                 return Some(WorkItem::SmallPack(pack));
             }
 
             if !st.dirs.is_empty() {
                 let take = st.dirs.len().min(DEFAULT_DIR_BATCH_SIZE);
                 let batch: Vec<_> = st.dirs.drain(..take).collect();
+                st.in_flight_count += 1;
                 return Some(WorkItem::DirBatch(batch));
             }
 
-            if st.walk_done {
+            // Only exit when walk is done AND no other worker holds an in-flight item
+            // (prevents exiting right before a failing peer requeues the last chunk).
+            if st.walk_done && st.in_flight_count == 0 {
                 return None;
             }
 
             st = self.cv.wait(st).unwrap();
+        }
+    }
+}
+
+/// Walks `sources` to collect large-file resume candidates (`size > DEFAULT_SMALL_FILE_THRESHOLD`)
+/// capped at `max_entries`.
+pub fn collect_resume_candidates(sources: &[PathBuf], max_entries: usize) -> Vec<ResumeCandidate> {
+    let mut out = Vec::new();
+    for src in sources {
+        if out.len() >= max_entries {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_resume_dir(src, &name, max_entries, &mut out);
+        } else if meta.is_file() && meta.len() > DEFAULT_SMALL_FILE_THRESHOLD {
+            out.push(ResumeCandidate {
+                rel_path: name,
+                size: meta.len(),
+                mtime_ms: file_mtime_ms(&meta),
+            });
+        }
+    }
+    out
+}
+
+fn collect_resume_dir(dir: &Path, rel_prefix: &str, max_entries: usize, out: &mut Vec<ResumeCandidate>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= max_entries {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let rel = format!("{rel_prefix}/{}", entry.file_name().to_string_lossy());
+        if ft.is_dir() {
+            collect_resume_dir(&path, &rel, max_entries, out);
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() > DEFAULT_SMALL_FILE_THRESHOLD {
+                    out.push(ResumeCandidate {
+                        rel_path: rel,
+                        size: meta.len(),
+                        mtime_ms: file_mtime_ms(&meta),
+                    });
+                }
+            }
         }
     }
 }

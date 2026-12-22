@@ -12,14 +12,16 @@ use std::time::{Duration, Instant};
 use hybridfilexfer_core::protocol::{
     put_str_u32, read_ctrl_frame, read_data_handshake, write_ctrl_frame, write_data_handshake,
     ChecksumMode, ClientHello, ControlOp, HandshakeStatus, ServerHello, StorageType, CAPS_DEFAULT,
-    DEFAULT_PORT, PROTOCOL_VERSION,
+    CAP_RESUME, DEFAULT_PORT, PROTOCOL_VERSION,
 };
+use hybridfilexfer_core::scheduler::ResumeMap;
 use hybridfilexfer_core::session::{
-    decode_list_dir_resp, decode_transfer_done, encode_pull_request, encode_push_request,
+    client_await_pull_ready, client_query_push_resume, decode_list_dir_resp, decode_transfer_done,
+    encode_pull_request, encode_push_request,
 };
 use hybridfilexfer_core::stats::{format_bytes, format_speed, TransferStats};
 use hybridfilexfer_core::sys_io::{tune_ctrl_socket, tune_data_socket, DEFAULT_SOCKET_BUF_BYTES};
-use hybridfilexfer_core::transfer::{run_receiver, run_sender, DataChannel};
+use hybridfilexfer_core::transfer::{run_receiver, run_sender, run_sender_with_resume, DataChannel};
 
 mod app;
 mod json;
@@ -443,22 +445,31 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
     let labels: Vec<_> = chans.iter().map(|c| c.label.clone()).collect();
     let stats = Arc::new(TransferStats::new(labels));
 
-    if is_push {
+    let resume_map = if is_push {
+        let paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+        let map = if (server_hello.caps & CAP_RESUME) != 0 {
+            client_query_push_resume(&mut ctrl, &paths, &dest).unwrap_or_default()
+        } else {
+            ResumeMap::new()
+        };
         let req = encode_push_request(&dest).map_err(|e| e.to_string())?;
         write_ctrl_frame(&mut ctrl, ControlOp::RequestPush, &req).map_err(|e| e.to_string())?;
+        let (op, payload) = read_ctrl_frame(&mut ctrl).map_err(|e| e.to_string())?;
+        if op != ControlOp::TransferReady {
+            return Err(format!("server not ready: {op:?} {}", String::from_utf8_lossy(&payload)));
+        }
+        map
     } else {
         let req = encode_pull_request(&sources).map_err(|e| e.to_string())?;
         write_ctrl_frame(&mut ctrl, ControlOp::RequestPull, &req).map_err(|e| e.to_string())?;
-    }
-    let (op, payload) = read_ctrl_frame(&mut ctrl).map_err(|e| e.to_string())?;
-    if op != ControlOp::TransferReady {
-        return Err(format!("server not ready: {op:?} {}", String::from_utf8_lossy(&payload)));
-    }
+        client_await_pull_ready(&mut ctrl, Path::new(&dest)).map_err(|e| e.to_string())?;
+        ResumeMap::new()
+    };
 
     let (stop, reporter) = spawn_progress_reporter(Arc::clone(&stats));
     let res = if is_push {
         let paths: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
-        run_sender(chans, paths, server_hello.checksum_mode, Arc::clone(&stats))
+        run_sender_with_resume(chans, paths, server_hello.checksum_mode, Arc::clone(&stats), None, resume_map)
     } else {
         run_receiver(chans, PathBuf::from(dest), storage_type, Arc::clone(&stats))
     };

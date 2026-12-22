@@ -54,7 +54,7 @@ pub use imp::{
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::c_void;
     use std::fs::{self, File};
     use std::io::{self, Cursor, Read, Write};
@@ -62,26 +62,33 @@ mod imp {
     use std::os::windows::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use hybridfilexfer_core::protocol::{
         chunk_checksum32, fast_checksum32, ChecksumMode, ChunkHasher32, ClientHello, ControlOp,
         DataFrameHeader, FileMetaPayload, FrameType, HandshakeStatus, ServerHello, StorageType,
-        CAPS_DEFAULT, DATA_HEADER_SIZE, DATA_MAGIC, FLAG_HAS_CHECKSUM, FLAG_LAST_CHUNK,
-        PROTOCOL_VERSION,
+        CAPS_DEFAULT, CAP_RESUME, DATA_HEADER_SIZE, DATA_MAGIC, FLAG_HAS_CHECKSUM,
+        FLAG_LAST_CHUNK, PROTOCOL_VERSION,
     };
-    use hybridfilexfer_core::scheduler::{safe_join, walk_sources, WorkItem, WorkQueue};
+    use hybridfilexfer_core::resume::{
+        cleanup_meta, decode_resume_query, decode_resume_resp, encode_resume_query,
+        encode_resume_resp, inspect_resume_states, part_path, IntervalSet, ResumeMeta,
+    };
+    use hybridfilexfer_core::scheduler::{
+        collect_resume_candidates, safe_join, walk_sources, ChunkJob, ResumeMap, WorkItem,
+        WorkQueue, MAX_RESUME_CANDIDATES,
+    };
     use hybridfilexfer_core::session::{
         decode_transfer_done, encode_pull_request, encode_push_request,
     };
     use hybridfilexfer_core::stats::{format_bytes, format_speed, TransferStats};
     use hybridfilexfer_core::sys_io::{
-        send_header_and_file_chunk, send_header_and_slice, tune_data_socket,
-        DEFAULT_SOCKET_BUF_BYTES,
+        configure_data_timeouts, send_header_and_file_chunk, send_header_and_slice,
+        set_file_mtime_fd, tune_data_socket, DEFAULT_SOCKET_BUF_BYTES,
     };
 
     // --- ADB Protocol Constants ---
@@ -100,6 +107,10 @@ mod imp {
     const DELAYED_ACK_BATCH_BYTES: u32 = 2 * 1024 * 1024;
     const RX_POOL_BUFFERS: usize = 64;
     const TX_RING_DEPTH: usize = 32;
+    const USB_REPLAY_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+    const WIFI_REPLAY_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+    const META_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+    const USB_ACK_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
     // --- Win32 / WinUSB / SetupAPI / CryptoAPI FFI ---
     type Handle = *mut c_void;
@@ -1499,26 +1510,116 @@ mod imp {
 
     // --- Shared Receiver File Table for decoupled PULL (USB writer + WiFi workers) ---
     struct OpenFileEntry {
-        file: File,
+        file: RwLock<Option<File>>,
+        part_path: PathBuf,
+        final_path: PathBuf,
         total_size: u64,
-        received: AtomicU64,
+        mtime_ms: i64,
+        ranges: Mutex<IntervalSet>,
+        last_meta_flush: Mutex<Instant>,
         finalized: AtomicBool,
     }
 
     impl OpenFileEntry {
-        fn mark_written(&self, n: u64) -> bool {
-            let now = self.received.fetch_add(n, Ordering::Relaxed) + n;
-            now >= self.total_size
-                && self
-                    .finalized
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
+        fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<bool> {
+            let guard = self.file.read().unwrap();
+            let Some(f) = guard.as_ref() else {
+                // Already finalized by another channel (harmless failover replay).
+                return Ok(false);
+            };
+            if !data.is_empty() {
+                write_at_win(f, offset, data)?;
+            }
+            Ok(true)
         }
+
+        /// Marks `[offset, offset + len)` as completely received & checksum-verified.
+        /// Atomically closes handle, sets mtime, renames `.part` -> final, and removes `.part.hfx`
+        /// once `[0, total_size)` is fully covered.
+        fn mark_chunk_complete(&self, offset: u64, len: u64) -> io::Result<bool> {
+            if len == 0 {
+                return Ok(false);
+            }
+            let complete = {
+                let mut ranges = self.ranges.lock().unwrap();
+                ranges.add(offset, offset.saturating_add(len));
+                ranges.is_complete(self.total_size)
+            };
+            if complete {
+                return self.finalize();
+            }
+            let should_flush = {
+                let mut last = self.last_meta_flush.lock().unwrap();
+                if last.elapsed() >= META_FLUSH_INTERVAL {
+                    *last = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_flush {
+                self.flush_meta();
+            }
+            Ok(false)
+        }
+
+        fn finalize(&self) -> io::Result<bool> {
+            if self
+                .finalized
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return Ok(false);
+            }
+            {
+                let mut guard = self.file.write().unwrap();
+                if let Some(f) = guard.take() {
+                    set_file_mtime_fd(&f, self.mtime_ms);
+                    drop(f);
+                }
+            }
+            if let Err(e) = fs::rename(&self.part_path, &self.final_path) {
+                self.finalized.store(false, Ordering::Release);
+                return Err(e);
+            }
+            cleanup_meta(&self.final_path);
+            Ok(true)
+        }
+
+        fn flush_meta(&self) {
+            if self.finalized.load(Ordering::Acquire) {
+                return;
+            }
+            let snapshot: Vec<(u64, u64)> = self.ranges.lock().unwrap().ranges().to_vec();
+            if !snapshot.is_empty() {
+                let _ = ResumeMeta::save_atomic(
+                    &self.final_path,
+                    self.total_size,
+                    self.mtime_ms,
+                    &snapshot,
+                );
+            }
+        }
+    }
+
+    impl Drop for OpenFileEntry {
+        fn drop(&mut self) {
+            if !self.finalized.load(Ordering::Acquire) {
+                self.flush_meta();
+            }
+        }
+    }
+
+    enum RegisterResult {
+        Open,
+        EmptyCreated,
+        AlreadyCompleted,
     }
 
     struct SharedFileTable {
         dest_root: PathBuf,
         files: Mutex<HashMap<u32, Arc<OpenFileEntry>>>,
+        completed_ids: Mutex<HashSet<u32>>,
     }
 
     impl SharedFileTable {
@@ -1526,6 +1627,7 @@ mod imp {
             Self {
                 dest_root,
                 files: Mutex::new(HashMap::new()),
+                completed_ids: Mutex::new(HashSet::new()),
             }
         }
 
@@ -1542,46 +1644,100 @@ mod imp {
             &self,
             file_id: u32,
             meta: &FileMetaPayload,
-        ) -> io::Result<Option<Arc<OpenFileEntry>>> {
+        ) -> io::Result<RegisterResult> {
             let abs = safe_join(&self.dest_root, &meta.rel_path)?;
+            if self.completed_ids.lock().unwrap().contains(&file_id) {
+                return Ok(RegisterResult::AlreadyCompleted);
+            }
             {
                 let guard = self.files.lock().unwrap();
-                if let Some(existing) = guard.get(&file_id) {
-                    return Ok(Some(Arc::clone(existing)));
+                if guard.contains_key(&file_id) {
+                    return Ok(RegisterResult::Open);
                 }
             }
             Self::ensure_parent(&abs)?;
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .read(true)
-                .truncate(false)
-                .open(&abs)?;
             if meta.size == 0 {
-                file.set_len(0)?;
-                return Ok(None);
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&abs)?;
+                set_file_mtime_fd(&file, meta.mtime_ms);
+                self.completed_ids.lock().unwrap().insert(file_id);
+                return Ok(RegisterResult::EmptyCreated);
             }
             let mut guard = self.files.lock().unwrap();
-            if let Some(existing) = guard.get(&file_id) {
-                return Ok(Some(Arc::clone(existing)));
+            if self.completed_ids.lock().unwrap().contains(&file_id) {
+                return Ok(RegisterResult::AlreadyCompleted);
             }
-            file.set_len(meta.size)?;
+            if guard.contains_key(&file_id) {
+                return Ok(RegisterResult::Open);
+            }
+            let part = part_path(&abs);
+            let resumed = ResumeMeta::load_valid(&abs, meta.size, meta.mtime_ms);
+            let (file, initial_set) = if let Some(ranges) = resumed {
+                let set = IntervalSet::from_ranges(ranges);
+                if set.is_complete(meta.size) {
+                    fs::rename(&part, &abs)?;
+                    cleanup_meta(&abs);
+                    self.completed_ids.lock().unwrap().insert(file_id);
+                    return Ok(RegisterResult::AlreadyCompleted);
+                }
+                let f = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .read(true)
+                    .truncate(false)
+                    .open(&part)?;
+                (f, set)
+            } else {
+                cleanup_meta(&abs);
+                let f = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .read(true)
+                    .truncate(true)
+                    .open(&part)?;
+                f.set_len(meta.size)?;
+                (f, IntervalSet::new())
+            };
             let entry = Arc::new(OpenFileEntry {
-                file,
+                file: RwLock::new(Some(file)),
+                part_path: part,
+                final_path: abs,
                 total_size: meta.size,
-                received: AtomicU64::new(0),
+                mtime_ms: meta.mtime_ms,
+                ranges: Mutex::new(initial_set),
+                last_meta_flush: Mutex::new(Instant::now()),
                 finalized: AtomicBool::new(false),
             });
             guard.insert(file_id, Arc::clone(&entry));
-            Ok(Some(entry))
+            Ok(RegisterResult::Open)
         }
 
         fn get(&self, file_id: u32) -> Option<Arc<OpenFileEntry>> {
             self.files.lock().unwrap().get(&file_id).cloned()
         }
 
-        fn remove(&self, file_id: u32) {
+        fn is_completed(&self, file_id: u32) -> bool {
+            self.completed_ids.lock().unwrap().contains(&file_id)
+        }
+
+        fn mark_completed(&self, file_id: u32) {
             self.files.lock().unwrap().remove(&file_id);
+            self.completed_ids.lock().unwrap().insert(file_id);
+        }
+
+        fn has_incomplete_files(&self) -> bool {
+            !self.files.lock().unwrap().is_empty()
+        }
+
+        fn flush_all_meta(&self) {
+            let entries: Vec<Arc<OpenFileEntry>> =
+                self.files.lock().unwrap().values().cloned().collect();
+            for e in entries {
+                e.flush_meta();
+            }
         }
     }
 
@@ -1609,6 +1765,7 @@ mod imp {
         cur_hasher: Option<ChunkHasher32>,
         meta_acc: Vec<u8>,
         cur_entry: Option<Arc<OpenFileEntry>>,
+        skip_chunk: bool,
         done: bool,
     }
 
@@ -1623,6 +1780,7 @@ mod imp {
                 cur_hasher: None,
                 meta_acc: Vec::new(),
                 cur_entry: None,
+                skip_chunk: false,
                 done: false,
             }
         }
@@ -1685,6 +1843,8 @@ mod imp {
                         self.meta_acc.clear();
                     } else if hdr.frame_type == FrameType::DataChunk {
                         self.cur_entry = table.get(hdr.file_id);
+                        self.skip_chunk =
+                            self.cur_entry.is_none() && table.is_completed(hdr.file_id);
                     }
                     self.cur_hdr = Some(hdr);
                 }
@@ -1701,40 +1861,52 @@ mod imp {
                                 .extend_from_slice(&self.buf[self.pos..self.pos + take]);
                         }
                         FrameType::DataChunk => {
-                            let start = Instant::now();
-                            let entry = match &self.cur_entry {
-                                Some(e) => Arc::clone(e),
-                                None => {
-                                    // Wait briefly if another stream is just finishing FileMeta.
-                                    let mut found = None;
-                                    for _ in 0..500 {
-                                        if let Some(e) = table.get(hdr.file_id) {
-                                            found = Some(e);
-                                            break;
+                            if self.skip_chunk {
+                                // Already finalized file (harmless failover replay); discard.
+                            } else {
+                                let start = Instant::now();
+                                let entry_opt = match &self.cur_entry {
+                                    Some(e) => Some(Arc::clone(e)),
+                                    None => {
+                                        // Wait briefly if another stream is just finishing FileMeta.
+                                        let mut found = None;
+                                        let mut completed = false;
+                                        for _ in 0..500 {
+                                            if let Some(e) = table.get(hdr.file_id) {
+                                                found = Some(e);
+                                                break;
+                                            }
+                                            if table.is_completed(hdr.file_id) {
+                                                completed = true;
+                                                break;
+                                            }
+                                            thread::sleep(Duration::from_millis(1));
                                         }
-                                        thread::sleep(Duration::from_millis(1));
+                                        if let Some(e) = found {
+                                            self.cur_entry = Some(Arc::clone(&e));
+                                            Some(e)
+                                        } else if completed {
+                                            self.skip_chunk = true;
+                                            None
+                                        } else {
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                format!("unknown file_id={}", hdr.file_id),
+                                            ));
+                                        }
                                     }
-                                    let e = found.ok_or_else(|| {
-                                        io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            format!("unknown file_id={}", hdr.file_id),
-                                        )
-                                    })?;
-                                    self.cur_entry = Some(Arc::clone(&e));
-                                    e
+                                };
+                                if let Some(entry) = entry_opt {
+                                    let slice = &self.buf[self.pos..self.pos + take];
+                                    if let Some(h) = self.cur_hasher.as_mut() {
+                                        h.update(slice);
+                                    }
+                                    let _ = entry.write_at(self.cur_off, slice)?;
+                                    self.cur_off += take as u64;
+                                    stats.channels[channel_idx]
+                                        .record_chunk(take as u64, start.elapsed());
+                                    stats.add_bytes(take as u64);
                                 }
-                            };
-                            let slice = &self.buf[self.pos..self.pos + take];
-                            if let Some(h) = self.cur_hasher.as_mut() {
-                                h.update(slice);
-                            }
-                            write_at_win(&entry.file, self.cur_off, slice)?;
-                            self.cur_off += take as u64;
-                            stats.channels[channel_idx].record_chunk(take as u64, start.elapsed());
-                            stats.add_bytes(take as u64);
-                            if entry.mark_written(take as u64) {
-                                table.remove(hdr.file_id);
-                                stats.add_file();
                             }
                         }
                         FrameType::DirBatch => {
@@ -1752,41 +1924,55 @@ mod imp {
                 }
                 if self.cur_rem == 0 {
                     if let Some(h) = self.cur_hasher.take() {
-                        let got = h.finish();
-                        if got != hdr.checksum {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "{:?} checksum mismatch for file_id {} offset {} (got 0x{got:08x}, expected 0x{:08x})",
-                                    hdr.frame_type, hdr.file_id, hdr.offset, hdr.checksum
-                                ),
-                            ));
+                        if !self.skip_chunk {
+                            let got = h.finish();
+                            if got != hdr.checksum {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "{:?} checksum mismatch for file_id {} offset {} (got 0x{got:08x}, expected 0x{:08x})",
+                                        hdr.frame_type, hdr.file_id, hdr.offset, hdr.checksum
+                                    ),
+                                ));
+                            }
                         }
                     }
                     match hdr.frame_type {
                         FrameType::FileMeta => {
                             let meta = FileMetaPayload::decode(&self.meta_acc)?;
-                            if table.register_file(hdr.file_id, &meta)?.is_none() {
-                                stats.add_file();
+                            match table.register_file(hdr.file_id, &meta)? {
+                                RegisterResult::EmptyCreated => stats.add_file(),
+                                RegisterResult::Open | RegisterResult::AlreadyCompleted => {}
                             }
                             self.meta_acc.clear();
+                        }
+                        FrameType::DataChunk => {
+                            if !self.skip_chunk {
+                                if let Some(entry) = self.cur_entry.as_ref() {
+                                    if entry.mark_chunk_complete(
+                                        hdr.offset,
+                                        hdr.payload_len as u64,
+                                    )? {
+                                        table.mark_completed(hdr.file_id);
+                                        stats.add_file();
+                                    }
+                                }
+                            }
                         }
                         FrameType::DirBatch => {
                             let mut cur = Cursor::new(&self.meta_acc);
                             let mut cnt_b = [0u8; 4];
-                            if cur.read_exact(&mut cnt_b).is_ok() {
-                                let cnt = u32::from_le_bytes(cnt_b);
-                                for _ in 0..cnt {
-                                    let Ok(rel) = hybridfilexfer_core::protocol::read_str_u32(&mut cur) else {
-                                        break;
-                                    };
-                                    let mut skip = [0u8; 12];
-                                    let _ = cur.read_exact(&mut skip);
-                                    if let Ok(abs) = safe_join(&table.dest_root, &rel) {
-                                        let _ = fs::create_dir_all(abs);
-                                        stats.add_dir();
-                                    }
-                                }
+                            cur.read_exact(&mut cnt_b)?;
+                            let cnt = u32::from_le_bytes(cnt_b);
+                            for _ in 0..cnt {
+                                let mut hdr_b = [0u8; 12];
+                                cur.read_exact(&mut hdr_b)?;
+                                let _mtime_ms = i64::from_le_bytes(hdr_b[0..8].try_into().unwrap());
+                                let _mode = u32::from_le_bytes(hdr_b[8..12].try_into().unwrap());
+                                let rel = hybridfilexfer_core::protocol::read_str_u32(&mut cur)?;
+                                let abs = safe_join(&table.dest_root, &rel)?;
+                                fs::create_dir_all(abs)?;
+                                stats.add_dir();
                             }
                             self.meta_acc.clear();
                         }
@@ -1801,23 +1987,34 @@ mod imp {
                             }
                             let mut cur = Cursor::new(&self.meta_acc);
                             let mut cnt_b = [0u8; 4];
-                            if cur.read_exact(&mut cnt_b).is_ok() {
-                                let cnt = u32::from_le_bytes(cnt_b);
-                                for _ in 0..cnt {
-                                    let rel = hybridfilexfer_core::protocol::read_str_u32(&mut cur)?;
-                                    let mut meta_b = [0u8; 20];
-                                    cur.read_exact(&mut meta_b)?;
-                                    let sz = u64::from_le_bytes(meta_b[0..8].try_into().unwrap()) as usize;
-                                    let mut data = vec![0u8; sz];
-                                    if sz > 0 {
-                                        cur.read_exact(&mut data)?;
-                                    }
-                                    let abs = safe_join(&table.dest_root, &rel)?;
-                                    SharedFileTable::ensure_parent(&abs)?;
-                                    fs::write(&abs, &data)?;
-                                    stats.add_bytes(sz as u64);
-                                    stats.add_file();
+                            cur.read_exact(&mut cnt_b)?;
+                            let cnt = u32::from_le_bytes(cnt_b);
+                            for _ in 0..cnt {
+                                let mut meta_b = [0u8; 16];
+                                cur.read_exact(&mut meta_b)?;
+                                let sz = u32::from_le_bytes(meta_b[0..4].try_into().unwrap()) as usize;
+                                let mtime_ms = i64::from_le_bytes(meta_b[4..12].try_into().unwrap());
+                                let _mode = u32::from_le_bytes(meta_b[12..16].try_into().unwrap());
+                                let rel = hybridfilexfer_core::protocol::read_str_u32(&mut cur)?;
+                                let mut data = vec![0u8; sz];
+                                if sz > 0 {
+                                    cur.read_exact(&mut data)?;
                                 }
+                                let abs = safe_join(&table.dest_root, &rel)?;
+                                SharedFileTable::ensure_parent(&abs)?;
+                                let part = part_path(&abs);
+                                {
+                                    let f = fs::OpenOptions::new()
+                                        .write(true)
+                                        .create(true)
+                                        .truncate(true)
+                                        .open(&part)?;
+                                    write_at_win(&f, 0, &data)?;
+                                    set_file_mtime_fd(&f, mtime_ms);
+                                }
+                                fs::rename(&part, &abs)?;
+                                stats.add_bytes(sz as u64);
+                                stats.add_file();
                             }
                             self.meta_acc.clear();
                         }
@@ -1825,6 +2022,7 @@ mod imp {
                     }
                     self.cur_hdr = None;
                     self.cur_entry = None;
+                    self.skip_chunk = false;
                 }
             }
             Ok(())
@@ -1962,6 +2160,53 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn read_winusb_ctrl_frame(
+        usb: &WinUsbAdb,
+        reader: &mut ExactUsbReader,
+        rbuf: &mut Vec<u8>,
+        ctrl_acc: &mut Vec<u8>,
+        ctrl_local: u32,
+        ctrl_remote: u32,
+        has_dack: bool,
+    ) -> io::Result<(ControlOp, Vec<u8>)> {
+        loop {
+            if ctrl_acc.len() >= 5 {
+                let op = ControlOp::from_u8(ctrl_acc[0])?;
+                let plen = u32::from_le_bytes(ctrl_acc[1..5].try_into().unwrap()) as usize;
+                if ctrl_acc.len() >= 5 + plen {
+                    let payload = ctrl_acc[5..5 + plen].to_vec();
+                    ctrl_acc.drain(..5 + plen);
+                    return Ok((op, payload));
+                }
+            }
+            let chunk = recv_usb_stream_msg(
+                usb,
+                reader,
+                rbuf,
+                ctrl_local,
+                ctrl_remote,
+                has_dack,
+                None,
+            )?;
+            ctrl_acc.extend_from_slice(&chunk);
+        }
+    }
+
+    fn send_winusb_ctrl_frame(
+        usb: &WinUsbAdb,
+        ctrl_local: u32,
+        ctrl_remote: u32,
+        op: ControlOp,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.push(op as u8);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        usb.send_msg(A_WRTE, ctrl_local, ctrl_remote, &frame)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn run_winusb_push_or_pull_with_stats(
         is_push: bool,
         wifi_addrs: &[String],
@@ -2085,36 +2330,99 @@ mod imp {
             labels.push(lbl.clone());
         }
 
-        // 4. Send RequestPush / RequestPull and wait for TransferReady
-        let req_bytes = if is_push {
+        // 4. Negotiate resumable transfer states + send RequestPush / RequestPull + wait TransferReady
+        let mut post_ctrl_acc = Vec::new();
+        let mut resume_map = ResumeMap::new();
+        if is_push {
+            if (server_hello.caps & CAP_RESUME) != 0 {
+                let src_paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+                let candidates = collect_resume_candidates(&src_paths, MAX_RESUME_CANDIDATES);
+                if !candidates.is_empty() {
+                    if let Ok(q) = encode_resume_query(dest, &candidates) {
+                        if send_winusb_ctrl_frame(
+                            &usb,
+                            ctrl_local,
+                            ctrl_remote,
+                            ControlOp::ResumeQuery,
+                            &q,
+                        )
+                        .is_ok()
+                        {
+                            if let Ok((ControlOp::ResumeResp, resp_payload)) =
+                                read_winusb_ctrl_frame(
+                                    &usb,
+                                    &mut reader,
+                                    &mut rbuf,
+                                    &mut post_ctrl_acc,
+                                    ctrl_local,
+                                    ctrl_remote,
+                                    has_dack,
+                                )
+                            {
+                                if let Ok(states) = decode_resume_resp(&resp_payload) {
+                                    for (cand, st) in candidates.into_iter().zip(states.into_iter())
+                                    {
+                                        resume_map.insert(cand.rel_path, st);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let req = encode_push_request(dest).map_err(|e| e.to_string())?;
-            let mut f = Vec::with_capacity(5 + req.len());
-            f.push(ControlOp::RequestPush as u8);
-            f.extend_from_slice(&(req.len() as u32).to_le_bytes());
-            f.extend_from_slice(&req);
-            f
+            send_winusb_ctrl_frame(&usb, ctrl_local, ctrl_remote, ControlOp::RequestPush, &req)
+                .map_err(|e| e.to_string())?;
+            let (op, payload) = read_winusb_ctrl_frame(
+                &usb,
+                &mut reader,
+                &mut rbuf,
+                &mut post_ctrl_acc,
+                ctrl_local,
+                ctrl_remote,
+                has_dack,
+            )
+            .map_err(|e| format!("waiting TransferReady failed: {e}"))?;
+            if op != ControlOp::TransferReady {
+                return Err(format!("server not ready: {op:?} {payload:?}"));
+            }
         } else {
             let req = encode_pull_request(sources).map_err(|e| e.to_string())?;
-            let mut f = Vec::with_capacity(5 + req.len());
-            f.push(ControlOp::RequestPull as u8);
-            f.extend_from_slice(&(req.len() as u32).to_le_bytes());
-            f.extend_from_slice(&req);
-            f
-        };
-        usb.send_msg(A_WRTE, ctrl_local, ctrl_remote, &req_bytes)
-            .map_err(|e| e.to_string())?;
-        let ready = recv_usb_stream_msg(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            ctrl_local,
-            ctrl_remote,
-            has_dack,
-            None,
-        )
-        .map_err(|e| format!("waiting TransferReady failed: {e}"))?;
-        if ready.first().copied() != Some(ControlOp::TransferReady as u8) {
-            return Err(format!("server not ready: {ready:?}"));
+            send_winusb_ctrl_frame(&usb, ctrl_local, ctrl_remote, ControlOp::RequestPull, &req)
+                .map_err(|e| e.to_string())?;
+            let dest_root = PathBuf::from(dest);
+            loop {
+                let (op, payload) = read_winusb_ctrl_frame(
+                    &usb,
+                    &mut reader,
+                    &mut rbuf,
+                    &mut post_ctrl_acc,
+                    ctrl_local,
+                    ctrl_remote,
+                    has_dack,
+                )
+                .map_err(|e| format!("waiting TransferReady failed: {e}"))?;
+                match op {
+                    ControlOp::ResumeQuery => {
+                        let (_dir, candidates) =
+                            decode_resume_query(&payload).map_err(|e| e.to_string())?;
+                        let states = inspect_resume_states(&dest_root, &candidates);
+                        let resp = encode_resume_resp(&states).map_err(|e| e.to_string())?;
+                        send_winusb_ctrl_frame(
+                            &usb,
+                            ctrl_local,
+                            ctrl_remote,
+                            ControlOp::ResumeResp,
+                            &resp,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    ControlOp::TransferReady => break,
+                    other => {
+                        return Err(format!("server not ready: {other:?} {payload:?}"));
+                    }
+                }
+            }
         }
 
         if is_cancelled() {
@@ -2142,6 +2450,7 @@ mod imp {
                 server_hello.checksum_mode,
                 Arc::clone(&stats),
                 cancel.clone(),
+                resume_map,
             )
         } else {
             run_winusb_pull_decoupled(
@@ -2414,6 +2723,8 @@ mod imp {
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
         // Thread 2: Dedicated disk writer for WinUSB streams
+        let clean_eos_count = Arc::new(AtomicUsize::new(0));
+        let clean_eos_writer = Arc::clone(&clean_eos_count);
         let table_usb = Arc::clone(&table);
         let stats_usb = Arc::clone(&stats);
         let free_tx_writer = free_tx;
@@ -2423,7 +2734,7 @@ mod imp {
             .spawn(move || -> io::Result<()> {
                 let mut parsers: Vec<HfxStreamParser> =
                     (0..usb_streams).map(|_| HfxStreamParser::new()).collect();
-                let mut done_cnt = 0usize;
+                let mut stream_dead = vec![false; usb_streams];
                 while let Ok(pkt) = pkt_rx.recv() {
                     if cancel_writer
                         .as_deref()
@@ -2434,21 +2745,24 @@ mod imp {
                     }
                     match pkt {
                         RxPacket::Data { stream_idx, buf } => {
-                            let was_done = parsers[stream_idx].done;
-                            parsers[stream_idx].feed(&buf, &table_usb, stream_idx, &stats_usb)?;
-                            if !was_done && parsers[stream_idx].done {
-                                done_cnt += 1;
+                            if !stream_dead[stream_idx] {
+                                let was_done = parsers[stream_idx].done;
+                                if let Err(e) =
+                                    parsers[stream_idx].feed(&buf, &table_usb, stream_idx, &stats_usb)
+                                {
+                                    // Fatal disk / checksum error aborts writer.
+                                    let _ = free_tx_writer.send(buf);
+                                    return Err(e);
+                                }
+                                if !was_done && parsers[stream_idx].done {
+                                    clean_eos_writer.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             let _ = free_tx_writer.send(buf);
-                            if done_cnt >= usb_streams {
-                                // Continue draining remaining buffers until rx exits cleanly?
-                                // Wait for StreamClosed only briefly by continuing loop until rx drops pkt_tx.
-                            }
                         }
                         RxPacket::StreamClosed { stream_idx } => {
                             if !parsers[stream_idx].done {
-                                parsers[stream_idx].done = true;
-                                done_cnt += 1;
+                                stream_dead[stream_idx] = true;
                             }
                         }
                     }
@@ -2459,15 +2773,18 @@ mod imp {
 
         // Thread 3..N: Parallel WiFi TCP receiver threads sharing the same SharedFileTable
         let mut wifi_handles = Vec::with_capacity(wifi_chans.len());
-        for (wi, (_lbl, mut stream)) in wifi_chans.into_iter().enumerate() {
+        for (wi, (lbl, mut stream)) in wifi_chans.into_iter().enumerate() {
             let ch_idx = usb_streams + wi;
             let tbl = Arc::clone(&table);
             let st = Arc::clone(&stats);
             let c_wifi = cancel.clone();
-            let h = thread::spawn(move || -> io::Result<()> {
+            let clean_eos_wifi = Arc::clone(&clean_eos_count);
+            let h = thread::spawn(move || -> (Option<io::Error>, bool) {
+                configure_data_timeouts(&stream);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                 let mut parser = HfxStreamParser::new();
                 let mut tmp = vec![0u8; 512 * 1024];
+                let mut idle_since = Instant::now();
                 while !parser.done {
                     if c_wifi
                         .as_deref()
@@ -2477,13 +2794,23 @@ mod imp {
                         break;
                     }
                     let n = match stream.read(&mut tmp) {
-                        Ok(n) => n,
+                        Ok(n) => {
+                            idle_since = Instant::now();
+                            n
+                        }
                         Err(e)
                             if matches!(
                                 e.kind(),
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
+                            if idle_since.elapsed() >= Duration::from_secs(20) {
+                                tbl.flush_all_meta();
+                                eprintln!(
+                                    "PULL WiFi channel {lbl} timed out; keeping remaining channel(s) alive"
+                                );
+                                return (Some(e), false);
+                            }
                             continue;
                         }
                         Err(e) => {
@@ -2494,26 +2821,40 @@ mod imp {
                             {
                                 break;
                             }
-                            return Err(e);
+                            tbl.flush_all_meta();
+                            eprintln!(
+                                "PULL WiFi channel {lbl} disconnected ({e}); keeping remaining channel(s) alive"
+                            );
+                            return (Some(e), false);
                         }
                     };
                     if n == 0 {
                         break;
                     }
-                    parser.feed(&tmp[..n], &tbl, ch_idx, &st)?;
+                    if let Err(e) = parser.feed(&tmp[..n], &tbl, ch_idx, &st) {
+                        return (Some(e), true);
+                    }
                 }
-                Ok(())
+                if parser.done {
+                    clean_eos_wifi.fetch_add(1, Ordering::Relaxed);
+                }
+                (None, false)
             });
             wifi_handles.push(h);
         }
 
         let rx_res = rx_handle.join().unwrap();
         let w_res = writer_handle.join().unwrap();
-        let mut wifi_err = None;
+        let mut wifi_disconnect_err: Option<io::Error> = None;
+        let mut wifi_fatal_err: Option<io::Error> = None;
         for h in wifi_handles {
-            if let Ok(Err(e)) = h.join() {
-                if wifi_err.is_none() {
-                    wifi_err = Some(e);
+            if let Ok((Some(e), is_fatal)) = h.join() {
+                if is_fatal {
+                    if wifi_fatal_err.is_none() {
+                        wifi_fatal_err = Some(e);
+                    }
+                } else if wifi_disconnect_err.is_none() {
+                    wifi_disconnect_err = Some(e);
                 }
             }
         }
@@ -2521,6 +2862,9 @@ mod imp {
         if let Some(wh) = watcher_handle {
             let _ = wh.join();
         }
+        // Flush resume state for any files that remain incomplete.
+        table.flush_all_meta();
+
         if cancel
             .as_deref()
             .map(|f| f.load(Ordering::Relaxed))
@@ -2531,15 +2875,30 @@ mod imp {
                 "transfer cancelled",
             ));
         }
-        rx_res?;
         w_res?;
-        if let Some(e) = wifi_err {
+        if let Some(e) = wifi_fatal_err {
             return Err(e);
         }
         if let Some(msg) = remote_err.lock().unwrap().take() {
             return Err(io::Error::new(io::ErrorKind::Other, format!("remote error: {msg}")));
         }
-        Ok(())
+        let had_disconnect = rx_res.is_err() || wifi_disconnect_err.is_some();
+        if !table.has_incomplete_files() && clean_eos_count.load(Ordering::Relaxed) > 0 {
+            if had_disconnect {
+                eprintln!(
+                    "PULL completed with failover (remaining channel(s) finished all files)"
+                );
+            }
+            return Ok(());
+        }
+        rx_res?;
+        if let Some(e) = wifi_disconnect_err {
+            return Err(e);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "incomplete PULL transfer: no active channels remaining",
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2556,10 +2915,13 @@ mod imp {
         checksum_mode: ChecksumMode,
         stats: Arc<TransferStats>,
         cancel: Option<Arc<AtomicBool>>,
+        resume_map: ResumeMap,
     ) -> io::Result<()> {
         let usb_streams = usb_remote_ids.len();
         let total_channels = usb_streams + wifi_chans.len();
-        let queue = Arc::new(WorkQueue::new(total_channels));
+        let queue = Arc::new(WorkQueue::new_with_resume(total_channels, resume_map));
+        // One USB loop worker handles all virtual USB streams; each WiFi TCP stream has its own worker.
+        queue.set_worker_count(usize::from(usb_streams > 0) + wifi_chans.len());
         let wifi_shutdown: Vec<TcpStream> = wifi_chans
             .iter()
             .filter_map(|(_, s)| s.try_clone().ok())
@@ -2581,6 +2943,8 @@ mod imp {
         let usb_ack = Arc::clone(&usb);
         let remote_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let remote_err_c = Arc::clone(&remote_err);
+        let remote_ok = Arc::new(AtomicBool::new(false));
+        let remote_ok_c = Arc::clone(&remote_ok);
         let cancel_ack = cancel.clone();
         let ack_handle = thread::Builder::new()
             .name("hfx-winusb-ack".into())
@@ -2625,10 +2989,17 @@ mod imp {
                                 let plen =
                                     u32::from_le_bytes(ctrl_acc[1..5].try_into().unwrap()) as usize;
                                 if ctrl_acc.len() >= 5 + plen {
-                                    if let Ok((_b, _ms, Some(err))) =
-                                        decode_transfer_done(&ctrl_acc[5..5 + plen])
-                                    {
-                                        *remote_err_c.lock().unwrap() = Some(err);
+                                    match decode_transfer_done(&ctrl_acc[5..5 + plen]) {
+                                        Ok((_b, _ms, Some(err))) => {
+                                            *remote_err_c.lock().unwrap() = Some(err);
+                                        }
+                                        Ok((_b, _ms, None)) => {
+                                            remote_ok_c.store(true, Ordering::Release);
+                                        }
+                                        Err(e) => {
+                                            *remote_err_c.lock().unwrap() =
+                                                Some(format!("invalid TransferDone: {e}"));
+                                        }
                                     }
                                     let _ = ack_tx.send((usize::MAX, 0));
                                     break;
@@ -2647,28 +3018,49 @@ mod imp {
             })
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-        // Track announced FileMeta IDs across both USB & WiFi workers
-        let announced = Arc::new(Mutex::new(std::collections::HashSet::<u32>::new()));
+        enum PushWorkerOutcome {
+            Finished,
+            Disconnected(io::Error),
+            Fatal(io::Error),
+        }
 
         // Spawn WiFi TCP sender workers sharing the exact same WorkQueue!
+        // Each worker maintains its own `announced_files` and a 16 MiB replay ring for seamless failover.
         let mut wifi_handles = Vec::with_capacity(wifi_chans.len());
-        for (wi, (_lbl, mut stream)) in wifi_chans.into_iter().enumerate() {
+        for (wi, (lbl, mut stream)) in wifi_chans.into_iter().enumerate() {
             let ch_idx = usb_streams + wi;
             let q = Arc::clone(&queue);
             let st = Arc::clone(&stats);
-            let ann = Arc::clone(&announced);
             let c_wifi = cancel.clone();
-            let h = thread::spawn(move || -> io::Result<()> {
+            let h = thread::spawn(move || -> PushWorkerOutcome {
+                configure_data_timeouts(&stream);
+                let mut announced_files: HashSet<u32> = HashSet::new();
                 let mut open_file: Option<(u32, File)> = None;
                 let mut buf = vec![0u8; 4 * 1024 * 1024];
+                let mut replay_ring: VecDeque<ChunkJob> = VecDeque::new();
+                let mut replay_bytes: u64 = 0;
+
+                let fail_wifi = |failed_item: WorkItem,
+                                 replay_ring: &VecDeque<ChunkJob>,
+                                 e: io::Error|
+                 -> PushWorkerOutcome {
+                    let replay: Vec<ChunkJob> = replay_ring.iter().cloned().collect();
+                    let rem = q.requeue_worker_items(Some(failed_item), replay, 1);
+                    eprintln!(
+                        "PUSH WiFi channel {lbl} disconnected ({e}); {rem} worker(s) remaining"
+                    );
+                    PushWorkerOutcome::Disconnected(e)
+                };
+
                 while let Some(item) = q.next_work(st.channels[ch_idx].ema_bps()) {
                     if c_wifi
                         .as_deref()
                         .map(|f| f.load(Ordering::Relaxed))
                         .unwrap_or(false)
                     {
+                        let _ = q.requeue_worker_items(Some(item), Vec::new(), 1);
                         q.abort();
-                        return Err(io::Error::new(
+                        return PushWorkerOutcome::Disconnected(io::Error::new(
                             io::ErrorKind::Interrupted,
                             "transfer cancelled",
                         ));
@@ -2678,38 +3070,108 @@ mod imp {
                             let mut payload = Vec::new();
                             payload.extend_from_slice(&(dirs.len() as u32).to_le_bytes());
                             for d in &dirs {
-                                hybridfilexfer_core::protocol::put_str_u32(&mut payload, &d.rel_path)?;
                                 payload.extend_from_slice(&d.mtime_ms.to_le_bytes());
                                 payload.extend_from_slice(&d.mode.to_le_bytes());
+                                if let Err(e) = hybridfilexfer_core::protocol::put_str_u32(
+                                    &mut payload,
+                                    &d.rel_path,
+                                ) {
+                                    let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                    q.mark_item_done();
+                                    q.abort();
+                                    return PushWorkerOutcome::Fatal(e);
+                                }
                             }
-                            let hdr = DataFrameHeader::new(FrameType::DirBatch, 0, 0, 0, payload.len() as u32, 0).encode();
-                            send_header_and_slice(&mut stream, &hdr, &payload)?;
+                            let hdr = DataFrameHeader::new(
+                                FrameType::DirBatch,
+                                0,
+                                0,
+                                0,
+                                payload.len() as u32,
+                                0,
+                            )
+                            .encode();
+                            if let Err(e) = send_header_and_slice(&mut stream, &hdr, &payload) {
+                                return fail_wifi(WorkItem::DirBatch(dirs), &replay_ring, e);
+                            }
                             st.total_dirs.fetch_add(dirs.len() as u64, Ordering::Relaxed);
+                            q.mark_item_done();
                         }
                         WorkItem::EmptyFile(meta) => {
-                            if ann.lock().unwrap().insert(meta.file_id) {
-                                let mp = FileMetaPayload {
+                            if !announced_files.contains(&meta.file_id) {
+                                let mp = match (FileMetaPayload {
                                     size: 0,
                                     mtime_ms: meta.mtime_ms,
                                     mode: meta.mode,
-                                    rel_path: meta.rel_path,
+                                    rel_path: meta.rel_path.clone(),
+                                })
+                                .encode()
+                                {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                        q.mark_item_done();
+                                        q.abort();
+                                        return PushWorkerOutcome::Fatal(e);
+                                    }
+                                };
+                                let hdr = DataFrameHeader::new(
+                                    FrameType::FileMeta,
+                                    0,
+                                    meta.file_id,
+                                    0,
+                                    mp.len() as u32,
+                                    0,
+                                )
+                                .encode();
+                                if let Err(e) = send_header_and_slice(&mut stream, &hdr, &mp) {
+                                    return fail_wifi(WorkItem::EmptyFile(meta), &replay_ring, e);
                                 }
-                                .encode()?;
-                                let hdr = DataFrameHeader::new(FrameType::FileMeta, 0, meta.file_id, 0, mp.len() as u32, 0).encode();
-                                send_header_and_slice(&mut stream, &hdr, &mp)?;
+                                announced_files.insert(meta.file_id);
                             }
-                            st.add_file();
+                            if q.mark_file_finished(meta.file_id) {
+                                st.add_file();
+                            }
+                            q.mark_item_done();
                         }
                         WorkItem::SmallPack(files) => {
                             let mut pack = Vec::new();
                             pack.extend_from_slice(&(files.len() as u32).to_le_bytes());
                             let mut tot = 0u64;
                             for sf in &files {
-                                let mut data = fs::read(&sf.abs_path)?;
-                                hybridfilexfer_core::protocol::put_str_u32(&mut pack, &sf.rel_path)?;
-                                pack.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                                let mut data = match fs::read(&sf.abs_path) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                        q.mark_item_done();
+                                        q.abort();
+                                        return PushWorkerOutcome::Fatal(e);
+                                    }
+                                };
+                                let sz = match u32::try_from(data.len()) {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                        q.mark_item_done();
+                                        q.abort();
+                                        return PushWorkerOutcome::Fatal(io::Error::new(
+                                            io::ErrorKind::InvalidInput,
+                                            "small file exceeds u32",
+                                        ));
+                                    }
+                                };
+                                pack.extend_from_slice(&sz.to_le_bytes());
                                 pack.extend_from_slice(&sf.mtime_ms.to_le_bytes());
                                 pack.extend_from_slice(&sf.mode.to_le_bytes());
+                                if let Err(e) = hybridfilexfer_core::protocol::put_str_u32(
+                                    &mut pack,
+                                    &sf.rel_path,
+                                ) {
+                                    let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                    q.mark_item_done();
+                                    q.abort();
+                                    return PushWorkerOutcome::Fatal(e);
+                                }
                                 tot += data.len() as u64;
                                 pack.append(&mut data);
                             }
@@ -2720,35 +3182,78 @@ mod imp {
                                     (FLAG_HAS_CHECKSUM, fast_checksum32(&pack))
                                 }
                             };
-                            let hdr = DataFrameHeader::new(FrameType::SmallPack, flags, 0, 0, pack.len() as u32, csum).encode();
-                            send_header_and_slice(&mut stream, &hdr, &pack)?;
+                            let hdr = DataFrameHeader::new(
+                                FrameType::SmallPack,
+                                flags,
+                                0,
+                                0,
+                                pack.len() as u32,
+                                csum,
+                            )
+                            .encode();
+                            if let Err(e) = send_header_and_slice(&mut stream, &hdr, &pack) {
+                                return fail_wifi(WorkItem::SmallPack(files), &replay_ring, e);
+                            }
                             st.channels[ch_idx].record_chunk(tot, t0.elapsed());
                             st.add_bytes(tot);
                             st.total_files.fetch_add(files.len() as u64, Ordering::Relaxed);
+                            q.mark_item_done();
                         }
                         WorkItem::DataChunk(chunk) => {
-                            if ann.lock().unwrap().insert(chunk.meta.file_id) {
-                                let mp = FileMetaPayload {
+                            if !announced_files.contains(&chunk.meta.file_id) {
+                                let mp = match (FileMetaPayload {
                                     size: chunk.meta.size,
                                     mtime_ms: chunk.meta.mtime_ms,
                                     mode: chunk.meta.mode,
                                     rel_path: chunk.meta.rel_path.clone(),
+                                })
+                                .encode()
+                                {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                        q.mark_item_done();
+                                        q.abort();
+                                        return PushWorkerOutcome::Fatal(e);
+                                    }
+                                };
+                                let mh = DataFrameHeader::new(
+                                    FrameType::FileMeta,
+                                    0,
+                                    chunk.meta.file_id,
+                                    0,
+                                    mp.len() as u32,
+                                    0,
+                                )
+                                .encode();
+                                if let Err(e) = send_header_and_slice(&mut stream, &mh, &mp) {
+                                    return fail_wifi(WorkItem::DataChunk(chunk), &replay_ring, e);
                                 }
-                                .encode()?;
-                                let mh = DataFrameHeader::new(FrameType::FileMeta, 0, chunk.meta.file_id, 0, mp.len() as u32, 0).encode();
-                                send_header_and_slice(&mut stream, &mh, &mp)?;
+                                announced_files.insert(chunk.meta.file_id);
                             }
                             let f = match &mut open_file {
                                 Some((id, f)) if *id == chunk.meta.file_id => f,
                                 _ => {
-                                    let f = File::open(&chunk.meta.abs_path)?;
+                                    let f = match File::open(&chunk.meta.abs_path) {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                            q.mark_item_done();
+                                            q.abort();
+                                            return PushWorkerOutcome::Fatal(e);
+                                        }
+                                    };
                                     open_file = Some((chunk.meta.file_id, f));
                                     &mut open_file.as_mut().unwrap().1
                                 }
                             };
                             let t0 = Instant::now();
-                            let mut flags = if chunk.is_last_chunk { FLAG_LAST_CHUNK } else { 0 };
-                            match checksum_mode {
+                            let mut flags = if chunk.is_last_chunk {
+                                FLAG_LAST_CHUNK
+                            } else {
+                                0
+                            };
+                            let send_res = match checksum_mode {
                                 ChecksumMode::None => {
                                     let hdr = DataFrameHeader::new(
                                         FrameType::DataChunk,
@@ -2759,7 +3264,13 @@ mod imp {
                                         0,
                                     )
                                     .encode();
-                                    send_header_and_file_chunk(&mut stream, &hdr, f, chunk.offset, chunk.len as usize)?;
+                                    send_header_and_file_chunk(
+                                        &mut stream,
+                                        &hdr,
+                                        f,
+                                        chunk.offset,
+                                        chunk.len as usize,
+                                    )
                                 }
                                 ChecksumMode::Fast32 => {
                                     flags |= FLAG_HAS_CHECKSUM;
@@ -2769,14 +3280,24 @@ mod imp {
                                     let slice = &mut buf[..chunk.len as usize];
                                     let mut roff = 0usize;
                                     while roff < slice.len() {
-                                        let n = f.seek_read(&mut slice[roff..], chunk.offset + roff as u64)?;
-                                        if n == 0 {
-                                            return Err(io::Error::new(
-                                                io::ErrorKind::UnexpectedEof,
-                                                "EOF reading file",
-                                            ));
+                                        match f.seek_read(&mut slice[roff..], chunk.offset + roff as u64) {
+                                            Ok(0) => {
+                                                let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                                q.mark_item_done();
+                                                q.abort();
+                                                return PushWorkerOutcome::Fatal(io::Error::new(
+                                                    io::ErrorKind::UnexpectedEof,
+                                                    "EOF reading file",
+                                                ));
+                                            }
+                                            Ok(n) => roff += n,
+                                            Err(e) => {
+                                                let _ = q.requeue_worker_items(None, Vec::new(), 1);
+                                                q.mark_item_done();
+                                                q.abort();
+                                                return PushWorkerOutcome::Fatal(e);
+                                            }
                                         }
-                                        roff += n;
                                     }
                                     let csum = chunk_checksum32(slice, chunk.meta.file_id, chunk.offset);
                                     let hdr = DataFrameHeader::new(
@@ -2788,20 +3309,38 @@ mod imp {
                                         csum,
                                     )
                                     .encode();
-                                    send_header_and_slice(&mut stream, &hdr, slice)?;
+                                    send_header_and_slice(&mut stream, &hdr, slice)
                                 }
+                            };
+                            if let Err(e) = send_res {
+                                return fail_wifi(WorkItem::DataChunk(chunk), &replay_ring, e);
                             }
                             st.channels[ch_idx].record_chunk(chunk.len as u64, t0.elapsed());
                             st.add_bytes(chunk.len as u64);
-                            if chunk.is_last_chunk {
+                            if chunk.is_last_chunk && q.mark_file_finished(chunk.meta.file_id) {
                                 st.add_file();
                             }
+                            replay_bytes = replay_bytes.saturating_add(chunk.len as u64);
+                            replay_ring.push_back(chunk);
+                            while replay_bytes > WIFI_REPLAY_WINDOW_BYTES && replay_ring.len() > 1 {
+                                if let Some(old) = replay_ring.pop_front() {
+                                    replay_bytes = replay_bytes.saturating_sub(old.len as u64);
+                                }
+                            }
+                            q.mark_item_done();
                         }
                     }
                 }
                 let eos = DataFrameHeader::new(FrameType::EndOfStream, 0, 0, 0, 0, 0).encode();
-                send_header_and_slice(&mut stream, &eos, &[])?;
-                Ok(())
+                if let Err(e) = send_header_and_slice(&mut stream, &eos, &[]) {
+                    let replay: Vec<ChunkJob> = replay_ring.into_iter().collect();
+                    let rem = q.requeue_worker_items(None, replay, 1);
+                    eprintln!(
+                        "PUSH WiFi channel {lbl} disconnected sending EOS ({e}); {rem} worker(s) remaining"
+                    );
+                    return PushWorkerOutcome::Disconnected(e);
+                }
+                PushWorkerOutcome::Finished
             });
             wifi_handles.push(h);
         }
@@ -2880,6 +3419,7 @@ mod imp {
                               fill: &mut dyn FnMut(&mut [u8]) -> io::Result<()>,
                               done_flag: &mut bool|
          -> io::Result<usize> {
+            let mut stall_since = Instant::now();
             loop {
                 if is_cancelled() {
                     return Err(io::Error::new(
@@ -2888,9 +3428,13 @@ mod imp {
                     ));
                 }
                 while let Ok((s, add)) = ack_rx.try_recv() {
+                    stall_since = Instant::now();
                     if s == usize::MAX {
                         *done_flag = true;
-                        break;
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "remote finished early",
+                        ));
                     }
                     if add < 0 {
                         return Err(io::Error::new(io::ErrorKind::ConnectionReset, "USB stream closed"));
@@ -2911,6 +3455,7 @@ mod imp {
                     None => {
                         match ack_rx.recv_timeout(Duration::from_millis(100)) {
                             Ok((s, add)) => {
+                                stall_since = Instant::now();
                                 if s == usize::MAX {
                                     *done_flag = true;
                                     return Err(io::Error::new(
@@ -2927,7 +3472,15 @@ mod imp {
                                 budgets[s] += add;
                                 continue;
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if stall_since.elapsed() >= USB_ACK_STALL_TIMEOUT {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "USB ACK stall timeout",
+                                    ));
+                                }
+                                continue;
+                            }
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
                                 return Err(if is_cancelled() {
                                     io::Error::new(
@@ -2988,6 +3541,11 @@ mod imp {
         };
 
         let mut push_err: Option<io::Error> = None;
+        let mut usb_failed = false;
+        let mut usb_finished = false;
+        let mut usb_announced: HashSet<u32> = HashSet::new();
+        let mut usb_replay_ring: VecDeque<ChunkJob> = VecDeque::new();
+        let mut usb_replay_bytes: u64 = 0;
         // Track true wall-clock aggregate USB TX throughput (EMA) so USB 10G stays at
         // max chunk size while USB 2.0 adapts down for smoother pacing and tail balancing.
         let mut usb_rate_bps: u64 = 128 * 1024 * 1024;
@@ -2995,6 +3553,7 @@ mod imp {
         let mut usb_win_bytes: u64 = 0;
         while let Some(item) = queue.next_work(usb_rate_bps) {
             if is_cancelled() {
+                let _ = queue.requeue_worker_items(Some(item), Vec::new(), usb_streams);
                 queue.abort();
                 push_err = Some(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -3002,15 +3561,16 @@ mod imp {
                 ));
                 break;
             }
+            let item_clone = item.clone();
             let res: io::Result<()> = (|| match item {
                 WorkItem::DirBatch(dirs) => {
                     flush_all(&mut tx_slots)?;
                     let mut payload = Vec::new();
                     payload.extend_from_slice(&(dirs.len() as u32).to_le_bytes());
                     for d in &dirs {
-                        hybridfilexfer_core::protocol::put_str_u32(&mut payload, &d.rel_path)?;
                         payload.extend_from_slice(&d.mtime_ms.to_le_bytes());
                         payload.extend_from_slice(&d.mode.to_le_bytes());
+                        hybridfilexfer_core::protocol::put_str_u32(&mut payload, &d.rel_path)?;
                     }
                     let hdr = DataFrameHeader::new(FrameType::DirBatch, 0, 0, 0, payload.len() as u32, 0).encode();
                     let mut f = Vec::with_capacity(DATA_HEADER_SIZE + payload.len());
@@ -3019,10 +3579,11 @@ mod imp {
                     let _ = usb.send_msg(A_WRTE, 101, usb_remote_ids[0], &f)?;
                     usb_budgets[0] -= f.len() as i64;
                     stats.total_dirs.fetch_add(dirs.len() as u64, Ordering::Relaxed);
+                    queue.mark_item_done();
                     Ok(())
                 }
                 WorkItem::EmptyFile(meta) => {
-                    if announced.lock().unwrap().insert(meta.file_id) {
+                    if !usb_announced.contains(&meta.file_id) {
                         flush_all(&mut tx_slots)?;
                         let mp = FileMetaPayload {
                             size: 0,
@@ -3037,8 +3598,12 @@ mod imp {
                         f.extend_from_slice(&mp);
                         let _ = usb.send_msg(A_WRTE, 101, usb_remote_ids[0], &f)?;
                         usb_budgets[0] -= f.len() as i64;
+                        usb_announced.insert(meta.file_id);
                     }
-                    stats.add_file();
+                    if queue.mark_file_finished(meta.file_id) {
+                        stats.add_file();
+                    }
+                    queue.mark_item_done();
                     Ok(())
                 }
                 WorkItem::SmallPack(files) => {
@@ -3048,10 +3613,13 @@ mod imp {
                     let mut tot = 0u64;
                     for sf in &files {
                         let mut data = fs::read(&sf.abs_path)?;
-                        hybridfilexfer_core::protocol::put_str_u32(&mut pack, &sf.rel_path)?;
-                        pack.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                        let sz = u32::try_from(data.len()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "small file exceeds u32")
+                        })?;
+                        pack.extend_from_slice(&sz.to_le_bytes());
                         pack.extend_from_slice(&sf.mtime_ms.to_le_bytes());
                         pack.extend_from_slice(&sf.mode.to_le_bytes());
+                        hybridfilexfer_core::protocol::put_str_u32(&mut pack, &sf.rel_path)?;
                         tot += data.len() as u64;
                         pack.append(&mut data);
                     }
@@ -3086,10 +3654,11 @@ mod imp {
                     }
                     stats.add_bytes(tot);
                     stats.total_files.fetch_add(files.len() as u64, Ordering::Relaxed);
+                    queue.mark_item_done();
                     Ok(())
                 }
                 WorkItem::DataChunk(chunk) => {
-                    if announced.lock().unwrap().insert(chunk.meta.file_id) {
+                    if !usb_announced.contains(&chunk.meta.file_id) {
                         flush_all(&mut tx_slots)?;
                         let mp = FileMetaPayload {
                             size: chunk.meta.size,
@@ -3104,6 +3673,7 @@ mod imp {
                         f.extend_from_slice(&mp);
                         let _ = usb.send_msg(A_WRTE, 101, usb_remote_ids[0], &f)?;
                         usb_budgets[0] -= f.len() as i64;
+                        usb_announced.insert(chunk.meta.file_id);
                     }
                     let file = match &mut open_file_cache {
                         Some((id, f)) if *id == chunk.meta.file_id => f,
@@ -3189,27 +3759,60 @@ mod imp {
                         cur_off += plen as u64;
                         rem -= plen;
                     }
-                    if chunk.is_last_chunk {
+                    if chunk.is_last_chunk && queue.mark_file_finished(chunk.meta.file_id) {
                         stats.add_file();
                     }
+                    usb_replay_bytes = usb_replay_bytes.saturating_add(chunk.len as u64);
+                    usb_replay_ring.push_back(chunk);
+                    while usb_replay_bytes > USB_REPLAY_WINDOW_BYTES && usb_replay_ring.len() > 1 {
+                        if let Some(old) = usb_replay_ring.pop_front() {
+                            usb_replay_bytes = usb_replay_bytes.saturating_sub(old.len as u64);
+                        }
+                    }
+                    queue.mark_item_done();
                     Ok(())
                 }
             })();
             if let Err(e) = res {
-                queue.abort();
-                push_err = Some(e);
+                if is_cancelled() {
+                    let _ = queue.requeue_worker_items(Some(item_clone), Vec::new(), usb_streams);
+                    queue.abort();
+                    push_err = Some(e);
+                } else {
+                    // Fail over the failed item + recent USB replay window to surviving WiFi worker(s).
+                    let replay: Vec<ChunkJob> = usb_replay_ring.iter().cloned().collect();
+                    let rem = queue.requeue_worker_items(Some(item_clone), replay, usb_streams);
+                    eprintln!(
+                        "PUSH WinUSB channel disconnected ({e}); {rem} remaining worker(s) continuing"
+                    );
+                    usb_failed = true;
+                    push_err = Some(e);
+                }
                 break;
             }
         }
 
-        if !is_cancelled() {
-            let _ = flush_all(&mut tx_slots);
-            // Send EndOfStream on every WinUSB data stream
-            let eos = DataFrameHeader::new(FrameType::EndOfStream, 0, 0, 0, 0, 0).encode();
-            for (s, &rid) in usb_remote_ids.iter().enumerate() {
-                let _ = usb.send_msg(A_WRTE, 101 + s as u32, rid, &eos);
+        if !is_cancelled() && !usb_failed {
+            if flush_all(&mut tx_slots).is_err() {
+                usb_failed = true;
+            } else {
+                // Send EndOfStream on every WinUSB data stream
+                let eos = DataFrameHeader::new(FrameType::EndOfStream, 0, 0, 0, 0, 0).encode();
+                let mut eos_ok = true;
+                for (s, &rid) in usb_remote_ids.iter().enumerate() {
+                    if usb.send_msg(A_WRTE, 101 + s as u32, rid, &eos).is_err() {
+                        eos_ok = false;
+                    }
+                }
+                if eos_ok {
+                    usb_finished = true;
+                } else {
+                    let replay: Vec<ChunkJob> = usb_replay_ring.iter().cloned().collect();
+                    let _ = queue.requeue_worker_items(None, replay, usb_streams);
+                    usb_failed = true;
+                }
             }
-        } else {
+        } else if is_cancelled() {
             // Reap every already-submitted complete (header, payload) pair cleanly so
             // adbd framing stays intact and remains online after cancellation.
             for s in tx_slots.iter_mut() {
@@ -3220,17 +3823,44 @@ mod imp {
             }
             // Wake ack_handle (host-side read only; never corrupts host->device framing).
             usb.abort_pipe_in();
+        } else {
+            // USB died mid-transfer; abort both pipes and reap any pending OVERLAPPED slots
+            // before `tx_slots` drops (avoids dangling kernel buffers) while WiFi finishes.
+            usb.abort_pipe_in();
+            usb.abort_pipe_out();
+            for s in tx_slots.iter_mut() {
+                let _ = wait_slot(s);
+            }
         }
 
         let _ = walker.join();
+        let mut wifi_finished = 0usize;
+        let mut wifi_fatal: Option<io::Error> = None;
+        let mut wifi_disconnect: Option<io::Error> = None;
         for h in wifi_handles {
-            if let Ok(Err(e)) = h.join() {
-                if push_err.is_none() {
-                    push_err = Some(e);
+            match h.join() {
+                Ok(PushWorkerOutcome::Finished) => wifi_finished += 1,
+                Ok(PushWorkerOutcome::Disconnected(e)) => {
+                    if wifi_disconnect.is_none() {
+                        wifi_disconnect = Some(e);
+                    }
+                }
+                Ok(PushWorkerOutcome::Fatal(e)) => {
+                    if wifi_fatal.is_none() {
+                        wifi_fatal = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if wifi_fatal.is_none() {
+                        wifi_fatal = Some(io::Error::new(
+                            io::ErrorKind::Other,
+                            "wifi sender thread panicked",
+                        ));
+                    }
                 }
             }
         }
-        if push_err.is_none() && !remote_done && !is_cancelled() {
+        if !usb_failed && !remote_done && !is_cancelled() {
             while let Ok((s, _)) = ack_rx.recv() {
                 if s == usize::MAX || is_cancelled() {
                     break;
@@ -3249,9 +3879,6 @@ mod imp {
                 "transfer cancelled",
             ));
         }
-        if let Some(e) = push_err {
-            return Err(e);
-        }
         if let Some(msg) = remote_err.lock().unwrap().take() {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -3261,6 +3888,30 @@ mod imp {
         if let Some(err) = queue.walk_error() {
             return Err(io::Error::new(io::ErrorKind::Other, err));
         }
-        Ok(())
+        if let Some(e) = wifi_fatal {
+            return Err(e);
+        }
+        if !usb_failed && !remote_ok.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "remote did not confirm TransferDone (connection closed or daemon exited)",
+            ));
+        }
+        if (usb_finished || wifi_finished > 0) && queue.all_done() {
+            if usb_failed || wifi_disconnect.is_some() {
+                eprintln!("PUSH completed with failover (remaining channel(s) finished all files)");
+            }
+            return Ok(());
+        }
+        if let Some(e) = push_err {
+            return Err(e);
+        }
+        if let Some(e) = wifi_disconnect {
+            return Err(e);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "all PUSH channels stopped before completion",
+        ))
     }
 }

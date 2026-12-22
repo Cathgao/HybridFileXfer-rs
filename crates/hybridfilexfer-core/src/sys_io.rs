@@ -19,6 +19,14 @@ pub fn tune_data_socket(stream: &TcpStream, buf_size: usize) {
     set_socket_buffers(stream, buf_size);
 }
 
+/// Applies bounded read/write timeouts on data sockets so a silently dropped link
+/// (e.g. WiFi toggled off without TCP RST) triggers failover instead of stalling forever.
+pub fn configure_data_timeouts(stream: &TcpStream) {
+    use std::time::Duration;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+}
+
 #[cfg(unix)]
 fn set_keepalive(stream: &TcpStream) {
     use std::os::unix::io::AsRawFd;
@@ -32,11 +40,57 @@ fn set_keepalive(stream: &TcpStream) {
             &one as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let idle: libc::c_int = 5;
+            let intvl: libc::c_int = 2;
+            let cnt: libc::c_int = 3;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
 }
 
 #[cfg(windows)]
-fn set_keepalive(_stream: &TcpStream) {}
+fn set_keepalive(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_KEEPALIVE: i32 = 0x0008;
+    let sock = stream.as_raw_socket() as usize;
+    let one = 1i32.to_ne_bytes();
+    unsafe {
+        let _ = setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, one.as_ptr(), 4);
+    }
+}
 
 #[cfg(unix)]
 fn set_socket_buffers(stream: &TcpStream, buf_size: usize) {
@@ -367,7 +421,39 @@ pub fn set_file_mtime_fd(file: &File, mtime_ms: i64) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn set_file_mtime_fd(file: &File, mtime_ms: i64) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileTime(
+            h_file: *mut c_void,
+            creation: *const FileTime,
+            last_access: *const FileTime,
+            last_write: *const FileTime,
+        ) -> i32;
+    }
+    if mtime_ms <= 0 {
+        return;
+    }
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let ticks = (mtime_ms as u64).saturating_mul(10_000).saturating_add(EPOCH_DIFF_100NS);
+    let ft = FileTime {
+        dw_low_date_time: ticks as u32,
+        dw_high_date_time: (ticks >> 32) as u32,
+    };
+    unsafe {
+        let _ = SetFileTime(file.as_raw_handle() as *mut c_void, std::ptr::null(), std::ptr::null(), &ft);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn set_file_mtime_fd(_file: &File, _mtime_ms: i64) {}
 
 pub fn file_mtime_ms(meta: &std::fs::Metadata) -> i64 {

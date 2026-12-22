@@ -46,6 +46,7 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
     private TextView statusPill;
     private TextView ipText;
     private TextView permText;
+    private ScrollView logScroll;
     private TextView logView;
     private Button permBtn;
     private Button toggleBtn;
@@ -199,6 +200,20 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         logTitle.setTypeface(null, Typeface.BOLD);
         logTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         logHead.addView(logTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button copyBtn = new Button(this);
+        copyBtn.setText("复制");
+        copyBtn.setAllCaps(false);
+        copyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        copyBtn.setTextColor(ACCENT);
+        copyBtn.setBackground(roundRect(FIELD, BORDER, 6));
+        copyBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        copyBtn.setOnClickListener(v -> copyLogs());
+        LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        copyLp.rightMargin = dp(6);
+        logHead.addView(copyBtn, copyLp);
+
         Button clearBtn = new Button(this);
         clearBtn.setText("清空");
         clearBtn.setAllCaps(false);
@@ -209,21 +224,33 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         clearBtn.setOnClickListener(v -> HfxDaemonService.clearLogs());
         logHead.addView(clearBtn);
 
-        ScrollView logScroll = new ScrollView(this);
-        logScroll.setFillViewport(true);
-        logScroll.setBackground(roundRect(Color.parseColor("#0D1426"), BORDER, 8));
-        logScroll.setOnTouchListener((v, ev) -> {
-            if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN
-                    || ev.getAction() == android.view.MotionEvent.ACTION_MOVE) {
-                v.getParent().requestDisallowInterceptTouchEvent(true);
-            } else if (ev.getAction() == android.view.MotionEvent.ACTION_UP
-                    || ev.getAction() == android.view.MotionEvent.ACTION_CANCEL) {
-                v.getParent().requestDisallowInterceptTouchEvent(false);
+        logScroll = new ScrollView(this) {
+            @Override
+            public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+                int action = ev.getActionMasked();
+                if (action == android.view.MotionEvent.ACTION_DOWN
+                        || action == android.view.MotionEvent.ACTION_MOVE) {
+                    android.view.ViewParent p = getParent();
+                    if (p != null) {
+                        p.requestDisallowInterceptTouchEvent(true);
+                    }
+                } else if (action == android.view.MotionEvent.ACTION_UP
+                        || action == android.view.MotionEvent.ACTION_CANCEL) {
+                    android.view.ViewParent p = getParent();
+                    if (p != null) {
+                        p.requestDisallowInterceptTouchEvent(false);
+                    }
+                }
+                return super.dispatchTouchEvent(ev);
             }
-            return false;
-        });
+        };
+        logScroll.setFillViewport(false);
+        logScroll.setVerticalScrollBarEnabled(true);
+        logScroll.setScrollbarFadingEnabled(false);
+        logScroll.setNestedScrollingEnabled(true);
+        logScroll.setBackground(roundRect(Color.parseColor("#0D1426"), BORDER, 8));
         logCard.addView(logScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(220)
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(240)
         ));
 
         logView = new TextView(this);
@@ -231,7 +258,6 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         logView.setTextColor(Color.parseColor("#CBD5E1"));
         logView.setPadding(dp(10), dp(8), dp(10), dp(8));
-        logView.setTextIsSelectable(true);
         logScroll.addView(logView, matchWrap());
 
         setContentView(pageScroll);
@@ -297,7 +323,20 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
             toggleBtn.setText("启动 HFX2 服务");
             toggleBtn.setBackground(roundRect(PRIMARY, ACCENT, 10));
         }
+        boolean atBottom = logScroll != null && !logScroll.canScrollVertically(1);
         logView.setText(logs == null || logs.isEmpty() ? summary + "\n等待启动..." : logs);
+        if (atBottom && logScroll != null) {
+            logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    private void copyLogs() {
+        CharSequence text = logView != null ? logView.getText() : "";
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null && text.length() > 0) {
+            cm.setPrimaryClip(ClipData.newPlainText("hfx_logs", text));
+            Toast.makeText(this, "已复制日志", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void onToggleService() {

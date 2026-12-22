@@ -13,17 +13,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hybridfilexfer_core::protocol::{
     read_ctrl_frame, write_ctrl_frame, ChecksumMode, ControlOp, FileEntry, ServerHello,
-    StorageType, DEFAULT_PORT,
+    StorageType, CAP_RESUME, DEFAULT_PORT,
 };
 #[cfg(not(windows))]
 use hybridfilexfer_core::protocol::put_str_u32;
+use hybridfilexfer_core::scheduler::ResumeMap;
 use hybridfilexfer_core::session::{
-    decode_transfer_done, encode_pull_request, encode_push_request, list_local_dir,
+    client_await_pull_ready, client_query_push_resume, decode_transfer_done, encode_pull_request,
+    encode_push_request, list_local_dir,
 };
 #[cfg(not(windows))]
 use hybridfilexfer_core::session::decode_list_dir_resp;
 use hybridfilexfer_core::stats::{TransferSnapshot, TransferStats};
-use hybridfilexfer_core::transfer::{run_receiver_cancellable, run_sender_cancellable};
+use hybridfilexfer_core::transfer::{run_receiver_cancellable, run_sender_with_resume};
 
 use crate::json::{self, escape_str, JsonValue};
 use crate::{
@@ -1100,30 +1102,40 @@ fn run_transfer_job(
     let stats = Arc::new(TransferStats::new(labels));
     *stats_slot.lock().unwrap() = Some(Arc::clone(&stats));
 
-    if is_push {
+    let resume_map = if is_push {
+        let paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+        let map = if (server_hello.caps & CAP_RESUME) != 0 {
+            client_query_push_resume(&mut ctrl, &paths, &dest).unwrap_or_default()
+        } else {
+            ResumeMap::new()
+        };
         let req = encode_push_request(&dest).map_err(|e| e.to_string())?;
         write_ctrl_frame(&mut ctrl, ControlOp::RequestPush, &req).map_err(|e| e.to_string())?;
+        let (op, payload) = read_ctrl_frame(&mut ctrl).map_err(|e| e.to_string())?;
+        if op != ControlOp::TransferReady {
+            return Err(format!(
+                "server not ready: {op:?} {}",
+                String::from_utf8_lossy(&payload)
+            ));
+        }
+        map
     } else {
         let req = encode_pull_request(&sources).map_err(|e| e.to_string())?;
         write_ctrl_frame(&mut ctrl, ControlOp::RequestPull, &req).map_err(|e| e.to_string())?;
-    }
-    let (op, payload) = read_ctrl_frame(&mut ctrl).map_err(|e| e.to_string())?;
-    if op != ControlOp::TransferReady {
-        return Err(format!(
-            "server not ready: {op:?} {}",
-            String::from_utf8_lossy(&payload)
-        ));
-    }
+        client_await_pull_ready(&mut ctrl, Path::new(&dest)).map_err(|e| e.to_string())?;
+        ResumeMap::new()
+    };
 
     set_job_state(state, job_id, TransferState::Transferring);
     let res = if is_push {
         let paths: Vec<PathBuf> = sources.into_iter().map(PathBuf::from).collect();
-        run_sender_cancellable(
+        run_sender_with_resume(
             chans,
             paths,
             server_hello.checksum_mode,
             Arc::clone(&stats),
             Some(cancel),
+            resume_map,
         )
     } else {
         run_receiver_cancellable(

@@ -11,7 +11,7 @@ use hybridfilexfer_core::protocol::{
     read_data_handshake, ChecksumMode, ClientHello, HandshakeStatus, LinkType, NetIfaceInfo,
     ServerHello, StorageType, CAPS_DEFAULT, CTRL_MAGIC, DATA_MAGIC, DEFAULT_PORT, PROTOCOL_VERSION,
 };
-use hybridfilexfer_core::session::serve_session;
+use hybridfilexfer_core::session::serve_session_with_caps;
 use hybridfilexfer_core::sys_io::{tune_ctrl_socket, tune_data_socket, DEFAULT_SOCKET_BUF_BYTES};
 use hybridfilexfer_core::transfer::DataChannel;
 
@@ -236,6 +236,7 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<DaemonConfig>, sessions: SessionM
         &cfg.root_dir,
         cfg.storage_type,
         negotiated_checksum,
+        negotiated_caps,
     );
     sessions.lock().unwrap().remove(&session_id);
     res
@@ -247,6 +248,7 @@ fn serve_session_with_pool(
     root_dir: &PathBuf,
     storage_type: StorageType,
     checksum_mode: ChecksumMode,
+    negotiated_caps: u32,
 ) -> io::Result<()> {
     // Wrap control loop so data channels can arrive asynchronously right before RequestPush/Pull.
     loop {
@@ -259,13 +261,36 @@ fn serve_session_with_pool(
             || op == hybridfilexfer_core::ControlOp::RequestPull as u8
         {
             let mut chans = slot.lock().unwrap().take();
-            let res = serve_session(ctrl, &mut chans, root_dir, storage_type, checksum_mode);
+            let res = serve_session_with_caps(
+                ctrl,
+                &mut chans,
+                root_dir,
+                storage_type,
+                checksum_mode,
+                negotiated_caps,
+            );
             return res;
         }
-        // For non-transfer ops, pass a temporary empty Option so serve_session handles one op?
-        // Handle Ping / ListDir / Mkdir / Delete / Shutdown directly here.
+        // Handle Ping / ListDir / Mkdir / Delete / ResumeQuery / Shutdown directly here.
         let (ctrl_op, payload) = hybridfilexfer_core::protocol::read_ctrl_frame(ctrl)?;
         match ctrl_op {
+            hybridfilexfer_core::ControlOp::ResumeQuery => {
+                let (dest_dir, candidates) =
+                    hybridfilexfer_core::resume::decode_resume_query(&payload)?;
+                let target = if dest_dir.is_empty() {
+                    root_dir.clone()
+                } else {
+                    PathBuf::from(dest_dir)
+                };
+                let states =
+                    hybridfilexfer_core::resume::inspect_resume_states(&target, &candidates);
+                let resp = hybridfilexfer_core::resume::encode_resume_resp(&states)?;
+                hybridfilexfer_core::protocol::write_ctrl_frame(
+                    ctrl,
+                    hybridfilexfer_core::ControlOp::ResumeResp,
+                    &resp,
+                )?;
+            }
             hybridfilexfer_core::ControlOp::Ping => {
                 hybridfilexfer_core::protocol::write_ctrl_frame(ctrl, hybridfilexfer_core::ControlOp::Pong, &payload)?;
             }
