@@ -19,8 +19,8 @@ use hybridfilexfer_core::protocol::{
 use hybridfilexfer_core::protocol::put_str_u32;
 use hybridfilexfer_core::scheduler::ResumeMap;
 use hybridfilexfer_core::session::{
-    client_await_pull_ready, client_query_push_resume, decode_transfer_done, encode_pull_request,
-    encode_push_request, list_local_dir,
+    client_await_pull_ready_with_opts, client_query_push_resume, decode_transfer_done,
+    encode_pull_request, encode_push_request, list_local_dir,
 };
 #[cfg(not(windows))]
 use hybridfilexfer_core::session::decode_list_dir_resp;
@@ -55,6 +55,7 @@ pub struct AppConfig {
     pub adb_port: String,
     pub last_local_dir: String,
     pub last_remote_dir: String,
+    pub overwrite_existing: bool,
 }
 
 impl Default for AppConfig {
@@ -74,6 +75,7 @@ impl Default for AppConfig {
             adb_port: String::new(),
             last_local_dir: default_local,
             last_remote_dir: "/sdcard/".into(),
+            overwrite_existing: false,
         }
     }
 }
@@ -166,6 +168,9 @@ impl AppConfig {
                 self.last_remote_dir = s.to_string();
             }
         }
+        if let Some(b) = val.get_bool("overwrite_existing") {
+            self.overwrite_existing = b;
+        }
     }
 
     pub fn to_json(&self) -> String {
@@ -174,7 +179,7 @@ impl AppConfig {
                 "{{\"ctrl_addr\":{},\"channels\":{},\"usb_mode\":{},",
                 "\"streams\":{},\"usb_streams\":{},\"daemon_port\":{},",
                 "\"storage_type\":{},\"checksum_mode\":{},\"token\":{},",
-                "\"adb_device\":{},\"adb_port\":{},\"last_local_dir\":{},\"last_remote_dir\":{}}}"
+                "\"adb_device\":{},\"adb_port\":{},\"last_local_dir\":{},\"last_remote_dir\":{},\"overwrite_existing\":{}}}"
             ),
             escape_str(&self.ctrl_addr),
             escape_str(&self.channels),
@@ -189,6 +194,7 @@ impl AppConfig {
             escape_str(&self.adb_port),
             escape_str(&self.last_local_dir),
             escape_str(&self.last_remote_dir),
+            if self.overwrite_existing { "true" } else { "false" },
         )
     }
 
@@ -421,6 +427,25 @@ pub fn remote_delete(cfg: &AppConfig, path: &str) -> Result<bool, String> {
     }
 }
 
+pub fn remote_delete_batch(cfg: &AppConfig, paths: &[String]) -> Result<usize, String> {
+    #[cfg(windows)]
+    {
+        return winusb_adb::winusb_delete_batch(cfg.daemon_port, paths, &cfg.token);
+    }
+    #[cfg(not(windows))]
+    {
+        let mut deleted = 0usize;
+        for p in paths {
+            if remote_delete(cfg, p)? {
+                deleted += 1;
+            } else {
+                return Err(format!("remote delete failed: {p}"));
+            }
+        }
+        Ok(deleted)
+    }
+}
+
 pub fn probe_adb_devices(adb_port: Option<u16>) -> Vec<String> {
     let Ok(out) = adb_command(adb_port, None).arg("devices").output() else {
         return Vec::new();
@@ -482,6 +507,7 @@ pub enum TransferState {
     Connecting,
     Transferring,
     Completed,
+    Skipped,
     Failed,
     Cancelled,
 }
@@ -493,6 +519,7 @@ impl TransferState {
             TransferState::Connecting => "connecting",
             TransferState::Transferring => "transferring",
             TransferState::Completed => "completed",
+            TransferState::Skipped => "skipped",
             TransferState::Failed => "failed",
             TransferState::Cancelled => "cancelled",
         }
@@ -526,6 +553,7 @@ pub struct TransferJobRecord {
     pub total_bytes: u64,
     pub total_files: u64,
     pub total_dirs: u64,
+    pub skipped_files: u64,
     pub avg_bps: u64,
     pub instant_bps: u64,
     pub usb_mode: String,
@@ -541,7 +569,7 @@ impl TransferJobRecord {
         let mut s = String::with_capacity(512);
         let _ = write!(
             s,
-            "{{\"id\":{},\"batch_id\":{},\"direction\":{},\"state\":{},\"dest\":{},\"started_unix_ms\":{},\"elapsed_ms\":{},\"total_bytes\":{},\"total_files\":{},\"total_dirs\":{},\"avg_bps\":{},\"instant_bps\":{},\"usb_mode\":{},\"checksum_mode\":{},\"error\":{},\"sources\":[",
+            "{{\"id\":{},\"batch_id\":{},\"direction\":{},\"state\":{},\"dest\":{},\"started_unix_ms\":{},\"elapsed_ms\":{},\"total_bytes\":{},\"total_files\":{},\"total_dirs\":{},\"skipped_files\":{},\"avg_bps\":{},\"instant_bps\":{},\"usb_mode\":{},\"checksum_mode\":{},\"error\":{},\"sources\":[",
             self.id,
             self.batch_id,
             escape_str(self.direction.as_str()),
@@ -552,6 +580,7 @@ impl TransferJobRecord {
             self.total_bytes,
             self.total_files,
             self.total_dirs,
+            self.skipped_files,
             self.avg_bps,
             self.instant_bps,
             escape_str(&self.usb_mode),
@@ -750,11 +779,12 @@ impl AppState {
         out
     }
 
-    pub fn start_transfer(
+    pub fn start_transfer_with_opts(
         self: &Arc<Self>,
         direction: TransferDirection,
         sources: Vec<String>,
         dest: String,
+        overwrite_override: Option<bool>,
     ) -> Result<u64, String> {
         if sources.is_empty() {
             return Err("no source paths selected".into());
@@ -770,6 +800,9 @@ impl AppState {
         }
 
         let mut cfg = self.config_snapshot();
+        if let Some(ov) = overwrite_override {
+            cfg.overwrite_existing = ov;
+        }
         // Auto-attach discovered WiFi IP(s) for dual-track acceleration when user didn't override channels.
         if cfg.channels.trim().is_empty() {
             let wifi = self.discovered_wifi_snapshot();
@@ -804,6 +837,7 @@ impl AppState {
                     total_bytes: 0,
                     total_files: 0,
                     total_dirs: 0,
+                    skipped_files: 0,
                     avg_bps: 0,
                     instant_bps: 0,
                     usb_mode: cfg.usb_mode.clone(),
@@ -855,6 +889,7 @@ impl AppState {
                         thread::sleep(Duration::from_millis(350));
                     }
 
+                    let skipped_counter = Arc::new(AtomicU64::new(0));
                     let res = run_transfer_job(
                         &state,
                         job_id,
@@ -864,18 +899,25 @@ impl AppState {
                         dest.clone(),
                         cancel.clone(),
                         stats_slot.clone(),
+                        Arc::clone(&skipped_counter),
                     );
                     let final_stats = stats_slot.lock().unwrap().take();
                     let was_cancelled = cancel.load(Ordering::Relaxed);
+                    let skipped = skipped_counter.load(Ordering::Relaxed);
                     {
                         let mut jobs = state.jobs.lock().unwrap();
                         if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
                             if let Some(st) = final_stats {
                                 apply_snapshot_to_job(j, &st.snapshot(), false);
                             }
+                            j.skipped_files = skipped;
                             match res {
                                 Ok(()) => {
-                                    j.state = TransferState::Completed;
+                                    if skipped > 0 && j.total_bytes == 0 && j.total_files == 0 {
+                                        j.state = TransferState::Skipped;
+                                    } else {
+                                        j.state = TransferState::Completed;
+                                    }
                                     j.error = None;
                                 }
                                 Err(e) if was_cancelled => {
@@ -1045,11 +1087,13 @@ fn run_transfer_job(
     dest: String,
     cancel: Arc<AtomicBool>,
     stats_slot: Arc<Mutex<Option<Arc<TransferStats>>>>,
+    skipped_counter: Arc<AtomicU64>,
 ) -> Result<(), String> {
     let is_push = direction == TransferDirection::Push;
     let usb_mode = cfg.parsed_usb_mode();
     let storage_type = cfg.parsed_storage();
     let checksum_mode = cfg.parsed_checksum();
+    let overwrite = cfg.overwrite_existing;
     let mut channel_addrs = cfg.parsed_channels();
     let mut ctrl_addr = cfg.ctrl_addr.clone();
 
@@ -1068,6 +1112,8 @@ fn run_transfer_job(
             &cfg.token,
             Some(stats_slot),
             Some(cancel),
+            overwrite,
+            Some(skipped_counter),
         );
     }
 
@@ -1104,8 +1150,14 @@ fn run_transfer_job(
 
     let resume_map = if is_push {
         let paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
-        let map = if (server_hello.caps & CAP_RESUME) != 0 {
-            client_query_push_resume(&mut ctrl, &paths, &dest).unwrap_or_default()
+        let map = if !overwrite && (server_hello.caps & CAP_RESUME) != 0 {
+            let m = client_query_push_resume(&mut ctrl, &paths, &dest).unwrap_or_default();
+            let skipped = m
+                .values()
+                .filter(|s| matches!(s, hybridfilexfer_core::resume::FileResumeState::Complete))
+                .count() as u64;
+            skipped_counter.fetch_add(skipped, Ordering::Relaxed);
+            m
         } else {
             ResumeMap::new()
         };
@@ -1122,7 +1174,13 @@ fn run_transfer_job(
     } else {
         let req = encode_pull_request(&sources).map_err(|e| e.to_string())?;
         write_ctrl_frame(&mut ctrl, ControlOp::RequestPull, &req).map_err(|e| e.to_string())?;
-        client_await_pull_ready(&mut ctrl, Path::new(&dest)).map_err(|e| e.to_string())?;
+        client_await_pull_ready_with_opts(
+            &mut ctrl,
+            Path::new(&dest),
+            overwrite,
+            Some(&skipped_counter),
+        )
+        .map_err(|e| e.to_string())?;
         ResumeMap::new()
     };
 

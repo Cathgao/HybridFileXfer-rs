@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::{
     connect_and_ping, delete_local, file_entries_to_json, list_local_dir_resolved,
-    list_local_roots, mkdir_local, probe_adb_devices, remote_delete, remote_list_dir,
-    remote_mkdir, run_adb_forward, server_hello_to_json, AppState, TransferDirection,
+    list_local_roots, mkdir_local, probe_adb_devices, remote_delete, remote_delete_batch,
+    remote_list_dir, remote_mkdir, run_adb_forward, server_hello_to_json, AppState,
+    TransferDirection,
 };
 use crate::json::{self, escape_str};
 
@@ -325,6 +326,9 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
             send_json(&mut writer, 200, &resp)
         }
         ("POST", "/api/remote/ls") => {
+            if state.has_active_transfer() {
+                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+            }
             let target = json::parse(body_str)
                 .ok()
                 .and_then(|v| v.get_str("path").map(|s| s.to_string()))
@@ -348,6 +352,9 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
             send_json(&mut writer, 200, &resp)
         }
         ("POST", "/api/remote/mkdir") => {
+            if state.has_active_transfer() {
+                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+            }
             let cfg = state.config_snapshot();
             let resp = match json::parse(body_str) {
                 Ok(v) => match v.get_str("path") {
@@ -363,6 +370,9 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
             send_json(&mut writer, 200, &resp)
         }
         ("POST", "/api/remote/delete") => {
+            if state.has_active_transfer() {
+                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+            }
             let cfg = state.config_snapshot();
             let resp = match json::parse(body_str) {
                 Ok(v) => match v.get_str("path") {
@@ -373,6 +383,27 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
                     },
                     _ => err_json("missing path"),
                 },
+                Err(e) => err_json(&e),
+            };
+            send_json(&mut writer, 200, &resp)
+        }
+        ("POST", "/api/remote/delete_batch") => {
+            if state.has_active_transfer() {
+                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+            }
+            let cfg = state.config_snapshot();
+            let resp = match json::parse(body_str) {
+                Ok(v) => {
+                    let paths = v.get_string_vec("paths");
+                    if paths.is_empty() {
+                        err_json("missing paths")
+                    } else {
+                        match remote_delete_batch(&cfg, &paths) {
+                            Ok(n) => format!("{{\"ok\":true,\"deleted\":{n}}}"),
+                            Err(e) => err_json(&e),
+                        }
+                    }
+                }
                 Err(e) => err_json(&e),
             };
             send_json(&mut writer, 200, &resp)
@@ -421,8 +452,9 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
                     };
                     let sources = v.get_string_vec("sources");
                     let dest = v.get_str("dest").unwrap_or("").to_string();
+                    let overwrite = v.get_bool("overwrite");
                     match direction {
-                        Some(dir) => match state.start_transfer(dir, sources, dest) {
+                        Some(dir) => match state.start_transfer_with_opts(dir, sources, dest, overwrite) {
                             Ok(id) => format!("{{\"ok\":true,\"job_id\":{id}}}"),
                             Err(e) => err_json(&e),
                         },

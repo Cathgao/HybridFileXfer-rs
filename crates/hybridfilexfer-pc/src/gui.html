@@ -239,6 +239,7 @@
   }
   .speed-big {
     font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
     font-size: 28px;
     font-weight: 700;
     color: var(--accent);
@@ -251,7 +252,7 @@
     font-size: 12px;
   }
   .meta-grid span { color: var(--muted); display: block; font-size: 11px; }
-  .meta-grid b { font-family: var(--mono); font-weight: 600; }
+  .meta-grid b { font-family: var(--mono); font-variant-numeric: tabular-nums; font-weight: 600; }
   .chart-wrap {
     display: flex;
     flex-direction: column;
@@ -309,12 +310,47 @@
   .ch-list::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
   .ch-list::-webkit-scrollbar-thumb:hover { background: #475569; }
   .job-title {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
     font-size: 11.5px;
     color: var(--muted);
-    margin-bottom: 2px;
+    margin-bottom: 4px;
+    min-width: 0;
+  }
+  .job-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .job-route {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    color: #cbd5e1;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .dir-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .dir-push {
+    background: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .dir-pull {
+    background: rgba(167, 139, 250, 0.14);
+    color: #c4b5fd;
+    border: 1px solid rgba(167, 139, 250, 0.35);
   }
   .ch-chip {
     display: inline-flex;
@@ -325,12 +361,14 @@
     border: 1px solid var(--border);
     border-radius: 6px;
     font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
     font-size: 11px;
   }
   .ch-dot { width: 7px; height: 7px; border-radius: 50%; }
 
   /* State badges */
   .st-completed { color: #86efac; }
+  .st-skipped { color: #fde68a; }
   .st-failed, .st-cancelled { color: #fca5a5; }
   .st-transferring, .st-connecting { color: #7dd3fc; }
   .st-queued { color: #fde68a; }
@@ -461,7 +499,11 @@
   <div class="dock-tabs">
     <button class="tab active" id="tabLive" onclick="switchTab('live')">实时监控</button>
     <button class="tab" id="tabHist" onclick="switchTab('hist')">传输历史 (<span id="histCount">0</span>)</button>
-    <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+    <div style="margin-left:auto;display:flex;gap:10px;align-items:center">
+      <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none" title="开启后忽略断点续传与同名秒跳，重新完整传输覆盖目标文件">
+        <input type="checkbox" id="chkOverwrite" onchange="toggleOverwrite(this.checked)" />
+        覆盖已存在
+      </label>
       <span id="modeSummary" style="color:var(--muted);font-family:var(--mono);font-size:11.5px"></span>
       <button class="btn-danger" id="btnCancel" style="display:none" onclick="cancelActive()">取消传输</button>
       <button id="btnClearHist" style="display:none" onclick="clearHistory()">清空记录</button>
@@ -510,6 +552,24 @@
   </div>
 </section>
 
+<!-- Conflict Confirmation Modal -->
+<div class="modal-bg" id="conflictModal" onclick="if(event.target===this)resolveConflict(null)">
+  <div class="modal" style="width:min(460px,92vw)">
+    <h3>目标已存在同名文件</h3>
+    <div style="font-size:12.5px;color:var(--muted);line-height:1.5;margin-bottom:10px">
+      以下文件在目标目录中已存在，请选择处理方式：
+    </div>
+    <div id="conflictList" style="max-height:160px;overflow:auto;background:#0d1426;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-family:var(--mono);font-size:12px;color:#e2e8f0;line-height:1.6"></div>
+    <div class="modal-foot" style="justify-content:space-between">
+      <button onclick="resolveConflict(null)">取消</button>
+      <div style="display:flex;gap:8px">
+        <button onclick="resolveConflict(false)">跳过 / 断点续传</button>
+        <button class="btn-primary" onclick="resolveConflict(true)">覆盖全部</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Settings Modal -->
 <div class="modal-bg" id="settingsModal" onclick="if(event.target===this)closeSettings()">
   <div class="modal">
@@ -548,6 +608,12 @@
           <option value="fast32">fast32 (推荐 · 边传边分片校验)</option>
           <option value="none">none (极速零拷贝 sendfile)</option>
         </select>
+      </div>
+      <div class="field full">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)">
+          <input type="checkbox" id="cfgOverwrite" />
+          强制覆盖已存在文件（不跳过同名同大小文件，忽略断点续传）
+        </label>
       </div>
     </div>
     <div class="modal-foot">
@@ -758,9 +824,14 @@ async function deleteSelected(side) {
   const items = Array.from(state[side].selected);
   if (!items.length) { toast('请先勾选要删除的项目', 'err'); return; }
   if (!confirm(`确定删除选中的 ${items.length} 个项目？此操作不可撤销。`)) return;
-  for (const p of items) {
-    const res = await api(`/api/${side}/delete`, { path: p });
-    if (!res.ok) { toast('删除失败: ' + res.error, 'err'); break; }
+  if (side === 'remote') {
+    const res = await api('/api/remote/delete_batch', { paths: items });
+    if (!res.ok) toast('删除失败: ' + res.error, 'err');
+  } else {
+    for (const p of items) {
+      const res = await api('/api/local/delete', { path: p });
+      if (!res.ok) { toast('删除失败: ' + res.error, 'err'); break; }
+    }
   }
   if (side === 'local') loadLocal(state.local.path); else loadRemote(state.remote.path);
 }
@@ -796,16 +867,49 @@ async function doAdbForward() {
   await connectServer();
 }
 
+let pendingConflict = null;
+function resolveConflict(overwriteChoice) {
+  el('conflictModal').classList.remove('open');
+  if (pendingConflict === null || overwriteChoice === null) {
+    pendingConflict = null;
+    return;
+  }
+  const { dir, sources, dest } = pendingConflict;
+  pendingConflict = null;
+  doStartTransfer(dir, sources, dest, overwriteChoice);
+}
+
+async function doStartTransfer(dir, sources, dest, overwrite) {
+  const res = await api('/api/transfer/start', { direction: dir, sources, dest, overwrite });
+  if (!res.ok) { toast('无法开始传输: ' + res.error, 'err'); return; }
+  toast(`${dir==='push'?'推送':'拉取'}任务已启动 (#${res.job_id})`, 'ok');
+  switchTab('live');
+  pollState();
+}
+
 async function startTransfer(dir) {
   const sources = dir === 'push' ? Array.from(state.local.selected) : Array.from(state.remote.selected);
   const dest = dir === 'push' ? state.remote.path : state.local.path;
   if (!sources.length) { toast(`请先在${dir==='push'?'左侧本地':'右侧远端'}勾选要传输的文件或目录`, 'err'); return; }
   if (!dest) { toast('目标目录不能为空', 'err'); return; }
-  const res = await api('/api/transfer/start', { direction: dir, sources, dest });
-  if (!res.ok) { toast('无法开始传输: ' + res.error, 'err'); return; }
-  toast(`${dir==='push'?'推送':'拉取'}任务已启动 (#${res.job_id})`, 'ok');
-  switchTab('live');
-  pollState();
+  const overwriteChecked = !!el('chkOverwrite').checked;
+  if (!overwriteChecked) {
+    const destEntries = dir === 'push' ? (state.remote.entries || []) : (state.local.entries || []);
+    const destNames = new Set(destEntries.map(e => e.name));
+    const conflicts = sources.map(s => baseName(s)).filter(n => destNames.has(n));
+    if (conflicts.length) {
+      el('conflictList').innerHTML = '';
+      conflicts.forEach(name => {
+        const div = document.createElement('div');
+        div.textContent = '• ' + name;
+        el('conflictList').appendChild(div);
+      });
+      pendingConflict = { dir, sources, dest };
+      el('conflictModal').classList.add('open');
+      return;
+    }
+  }
+  await doStartTransfer(dir, sources, dest, overwriteChecked);
 }
 
 async function cancelActive() {
@@ -833,9 +937,16 @@ function openSettings() {
   el('cfgUsbStreams').value = c.usb_streams || 4;
   el('cfgStorage').value = c.storage_type || 'ssd';
   el('cfgChecksum').value = c.checksum_mode || 'fast32';
+  el('cfgOverwrite').checked = !!c.overwrite_existing;
   el('settingsModal').classList.add('open');
 }
 function closeSettings() { el('settingsModal').classList.remove('open'); }
+
+async function toggleOverwrite(checked) {
+  const res = await api('/api/config', { overwrite_existing: !!checked });
+  if (res.ok) state.config = res.config;
+  toast(checked ? '已开启强制覆盖（不跳过同名文件）' : '已开启智能续传 / 同名跳过');
+}
 
 async function saveSettings() {
   const payload = {
@@ -845,10 +956,12 @@ async function saveSettings() {
     usb_streams: Number(el('cfgUsbStreams').value) || 4,
     storage_type: el('cfgStorage').value,
     checksum_mode: el('cfgChecksum').value,
+    overwrite_existing: !!el('cfgOverwrite').checked,
   };
   const res = await api('/api/config', payload);
   if (!res.ok) { toast('保存失败: ' + res.error, 'err'); return; }
   state.config = res.config;
+  el('chkOverwrite').checked = !!res.config.overwrite_existing;
   updateModeSummary();
   closeSettings();
   toast('设置已保存', 'ok');
@@ -875,7 +988,7 @@ function switchTab(tab) {
 }
 
 function stateLabel(s) {
-  return { queued:'排队中', connecting:'连接中', transferring:'传输中', completed:'已完成', failed:'失败', cancelled:'已取消' }[s] || s;
+  return { queued:'排队中', connecting:'连接中', transferring:'传输中', completed:'已完成', skipped:'已跳过', failed:'失败', cancelled:'已取消' }[s] || s;
 }
 
 let lastChartJob = null;
@@ -1036,15 +1149,43 @@ function renderJobs() {
     const batchIdx = batchJobs.findIndex(j => j.id === latest.id);
     const batchTag = batchJobs.length > 1 ? ` (${batchIdx + 1}/${batchJobs.length})` : '';
 
-    const dirTxt = latest.direction === 'push' ? '推送 →' : '← 拉取';
+    const isPush = latest.direction === 'push';
+    const dirBadge = isPush ? '推送 · 电脑 → 手机' : '拉取 · 手机 → 电脑';
+    const dirCls = isPush ? 'dir-push' : 'dir-pull';
     const srcLabel = formatSources(latest.sources);
     const suffix = latest.state === 'cancelled'
       ? ' · 已取消'
-      : (latest.error ? ` · 错误: ${latest.error}` : '');
-    const titleTxt = `#${latest.id}${batchTag} ${dirTxt} ${srcLabel} → ${latest.dest}${suffix}`;
-    el('jobTitle').textContent = titleTxt;
-    el('jobTitle').title = titleTxt;
-    el('jobTitle').style.color = (latest.error && latest.state !== 'cancelled') ? '#fca5a5' : '';
+      : (latest.state === 'skipped'
+        ? ' · 目标已存在（大小和修改时间一致）'
+        : (latest.error ? ` · 错误: ${latest.error}` : (latest.skipped_files > 0 ? ` · 跳过 ${latest.skipped_files}` : '')));
+    const routeTxt = `${srcLabel}  →  ${latest.dest}`;
+    const fullTip = `#${latest.id}${batchTag} ${dirBadge}\n${routeTxt}${suffix}`;
+    const titleEl = el('jobTitle');
+    titleEl.title = fullTip;
+    titleEl.innerHTML = '';
+    const metaRow = document.createElement('div');
+    metaRow.className = 'job-meta-row';
+    const idSpan = document.createElement('span');
+    idSpan.textContent = `#${latest.id}${batchTag}`;
+    const badge = document.createElement('span');
+    badge.className = `dir-badge ${dirCls}`;
+    badge.textContent = dirBadge;
+    metaRow.appendChild(idSpan);
+    metaRow.appendChild(badge);
+    if (suffix) {
+      const suf = document.createElement('span');
+      suf.textContent = suffix;
+      suf.style.color = (latest.error && latest.state !== 'cancelled') ? '#fca5a5' : 'var(--muted)';
+      suf.style.overflow = 'hidden';
+      suf.style.textOverflow = 'ellipsis';
+      suf.style.whiteSpace = 'nowrap';
+      metaRow.appendChild(suf);
+    }
+    const routeEl = document.createElement('div');
+    routeEl.className = 'job-route';
+    routeEl.textContent = routeTxt;
+    titleEl.appendChild(metaRow);
+    titleEl.appendChild(routeEl);
     const liveBps = active ? (latest.instant_bps || latest.avg_bps) : latest.avg_bps;
     el('liveSpeed').textContent = fmtSpeed(liveBps);
     el('liveBytes').textContent = fmtBytes(latest.total_bytes);
@@ -1071,15 +1212,22 @@ function renderJobs() {
     const errAttr = j.error ? ` title="${j.error.replace(/"/g,'&quot;')}"` : '';
     const srcLabel = formatSources(j.sources);
     const srcFull = (j.sources || []).join('\n').replace(/"/g, '&quot;');
+    const dirBadge = j.direction === 'push'
+      ? '<span class="dir-badge dir-push" title="电脑 → 手机">推送</span>'
+      : '<span class="dir-badge dir-pull" title="手机 → 电脑">拉取</span>';
+    const stTitle = j.state === 'skipped'
+      ? ' title="目标已存在相同大小和修改时间的文件，已跳过"'
+      : (j.error ? ` title="${j.error.replace(/"/g,'&quot;')}"` : (j.skipped_files > 0 ? ` title="其中跳过 ${j.skipped_files} 个已存在文件"` : ''));
+    const stText = stateLabel(j.state) + (j.state === 'completed' && j.skipped_files > 0 ? ` (跳${j.skipped_files})` : '') + (j.error ? ' ⚠' : '');
     tr.innerHTML = `
-      <td>${j.direction==='push'?'推送':'拉取'}</td>
+      <td>${dirBadge}</td>
       <td class="col-name" title="${srcFull}">${srcLabel}</td>
       <td class="col-name" style="color:var(--muted)">${j.dest}</td>
       <td style="font-family:var(--mono);font-size:11.5px;color:var(--muted)">${j.usb_mode}/${j.checksum_mode}</td>
       <td class="col-size">${fmtBytes(j.total_bytes)}</td>
       <td class="col-size">${fmtSpeed(j.avg_bps)}</td>
       <td class="col-size">${(j.elapsed_ms/1000).toFixed(2)}s</td>
-      <td class="st-${j.state}"${errAttr}>${stateLabel(j.state)}${j.error?' ⚠':''}</td>`;
+      <td class="st-${j.state}"${stTitle}>${stText}</td>`;
     hb.appendChild(tr);
   }
   return Boolean(active || queued);
@@ -1128,6 +1276,7 @@ async function init() {
   state.config = res.config || {};
   state.jobs = res.jobs || [];
   state.chartHistory = res.chart_history || [];
+  if (el('chkOverwrite')) el('chkOverwrite').checked = !!state.config.overwrite_existing;
   const remDir = state.config.last_remote_dir || '/sdcard';
   state.remote.path = remDir;
   el('remotePath').value = remDir;

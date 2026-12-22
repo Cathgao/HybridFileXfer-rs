@@ -163,12 +163,33 @@ pub fn client_query_push_resume(
 /// Client-side helper: waits for `TransferReady` during PULL while answering any `ResumeQuery`
 /// sent by the server so the sender can skip already-received byte ranges.
 pub fn client_await_pull_ready(ctrl: &mut TcpStream, dest_root: &Path) -> io::Result<()> {
+    client_await_pull_ready_with_opts(ctrl, dest_root, false, None)
+}
+
+pub fn client_await_pull_ready_with_opts(
+    ctrl: &mut TcpStream,
+    dest_root: &Path,
+    overwrite: bool,
+    skipped_out: Option<&std::sync::atomic::AtomicU64>,
+) -> io::Result<()> {
     loop {
         let (op, payload) = read_ctrl_frame(ctrl)?;
         match op {
             ControlOp::ResumeQuery => {
                 let (_dir, candidates) = decode_resume_query(&payload)?;
-                let states = inspect_resume_states(dest_root, &candidates);
+                let states = if overwrite {
+                    vec![crate::resume::FileResumeState::None; candidates.len()]
+                } else {
+                    let st = inspect_resume_states(dest_root, &candidates);
+                    if let Some(counter) = skipped_out {
+                        let n = st
+                            .iter()
+                            .filter(|s| matches!(s, crate::resume::FileResumeState::Complete))
+                            .count() as u64;
+                        counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    st
+                };
                 let resp = encode_resume_resp(&states)?;
                 write_ctrl_frame(ctrl, ControlOp::ResumeResp, &resp)?;
             }
