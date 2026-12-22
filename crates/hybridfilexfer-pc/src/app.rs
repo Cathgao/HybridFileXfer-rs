@@ -633,10 +633,105 @@ impl TransferJobRecord {
     }
 }
 
+struct BatchRateState {
+    last_elapsed_ms: u64,
+    instant_bps: u64,
+    channels: Vec<(String, u64, u64, u64)>,
+    raw_samples: VecDeque<(u64, u64, Vec<(String, u64)>)>,
+}
+
+impl BatchRateState {
+    fn new() -> Self {
+        Self {
+            last_elapsed_ms: 0,
+            instant_bps: 0,
+            channels: Vec::new(),
+            raw_samples: VecDeque::new(),
+        }
+    }
+
+    fn update(&mut self, snap: &TransferSnapshot) -> Option<SpeedSample> {
+        let now_ms = snap.elapsed.as_millis() as u64;
+        let dt_ms = now_ms.saturating_sub(self.last_elapsed_ms);
+        if dt_ms < 200 {
+            return None;
+        }
+        self.last_elapsed_ms = now_ms;
+        if now_ms < STARTUP_WARMUP_MS {
+            self.channels = snap
+                .channels
+                .iter()
+                .map(|c| (c.label.clone(), c.bytes, 0, c.chunks))
+                .collect();
+            return None;
+        }
+        let cur_ch_bytes: Vec<(String, u64)> = snap
+            .channels
+            .iter()
+            .map(|c| (c.label.clone(), c.bytes))
+            .collect();
+        self.raw_samples
+            .push_back((now_ms, snap.total_bytes, cur_ch_bytes));
+        while self.raw_samples.len() > 2 {
+            let second_t = self.raw_samples[1].0;
+            if now_ms.saturating_sub(second_t) >= RATE_SMOOTH_WINDOW_MS {
+                self.raw_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.raw_samples.len() < 2
+            || now_ms.saturating_sub(self.raw_samples.front().unwrap().0) < MIN_FIRST_WINDOW_MS
+        {
+            self.channels = snap
+                .channels
+                .iter()
+                .map(|c| {
+                    let prev_rate = self
+                        .channels
+                        .iter()
+                        .find(|(lbl, _, _, _)| lbl == &c.label)
+                        .map(|(_, _, r, _)| *r)
+                        .unwrap_or(0);
+                    (c.label.clone(), c.bytes, prev_rate, c.chunks)
+                })
+                .collect();
+            return None;
+        }
+        let front = self.raw_samples.front().unwrap();
+        let win_dt = now_ms.saturating_sub(front.0).max(1);
+        let total_delta = snap.total_bytes.saturating_sub(front.1);
+        let total_bps = ((total_delta as u128 * 1000) / win_dt as u128) as u64;
+        let mut ch_samples = Vec::with_capacity(snap.channels.len());
+        let mut new_channels = Vec::with_capacity(snap.channels.len());
+        for c in &snap.channels {
+            let prev_bytes = front
+                .2
+                .iter()
+                .find(|(lbl, _)| lbl == &c.label)
+                .map(|(_, b)| *b)
+                .unwrap_or(0);
+            let ch_delta = c.bytes.saturating_sub(prev_bytes);
+            let ch_bps = ((ch_delta as u128 * 1000) / win_dt as u128) as u64;
+            ch_samples.push((c.label.clone(), ch_bps));
+            new_channels.push((c.label.clone(), c.bytes, ch_bps, c.chunks));
+        }
+        self.instant_bps = total_bps;
+        self.channels = new_channels;
+        Some(SpeedSample {
+            elapsed_ms: now_ms,
+            total_bps,
+            channels: ch_samples,
+        })
+    }
+}
+
 struct ActiveHandle {
     job_id: u64,
     cancel: Arc<AtomicBool>,
     stats: Arc<Mutex<Option<Arc<TransferStats>>>>,
+    batch_progress: Option<Arc<winusb_adb::BatchProgress>>,
+    batch_rate: Mutex<BatchRateState>,
 }
 
 pub struct AppState {
@@ -715,22 +810,87 @@ impl AppState {
                 cfg.channels = wifi.join(",");
             }
         }
-        // Refresh live stats for active job if present.
-        let active_stats = self
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|h| (h.job_id, h.stats.lock().unwrap().clone()));
-        if let Some((job_id, Some(stats))) = active_stats {
-            let snap = stats.snapshot();
-            let sample = {
+        // Refresh live stats for active job (or active reused batch) if present.
+        let active_info = self.active.lock().unwrap().as_ref().map(|h| {
+            (
+                h.job_id,
+                h.stats.lock().unwrap().clone(),
+                h.batch_progress.clone(),
+            )
+        });
+        if let Some((job_id, opt_stats, opt_bp)) = active_info {
+            let mut global_sample: Option<SpeedSample> = None;
+            if let Some(bp) = opt_bp {
+                let items = bp.snapshot();
+                let snap_opt = opt_stats.as_ref().map(|s| s.snapshot());
+                let (live_bps, live_channels) = if let Some(snap) = snap_opt.as_ref() {
+                    let active_guard = self.active.lock().unwrap();
+                    if let Some(h) = active_guard.as_ref() {
+                        let mut br = h.batch_rate.lock().unwrap();
+                        global_sample = br.update(snap);
+                        (br.instant_bps, br.channels.clone())
+                    } else {
+                        (0, Vec::new())
+                    }
+                } else {
+                    (0, Vec::new())
+                };
                 let mut jobs = self.jobs.lock().unwrap();
-                jobs.iter_mut()
+                let mut live_job_id: Option<u64> = None;
+                let mut first_queued_id: Option<u64> = None;
+                for item in &items {
+                    if let Some(j) = jobs.iter_mut().find(|j| j.id == item.job_id) {
+                        j.total_bytes = item.bytes;
+                        j.total_files = item.files;
+                        j.total_dirs = item.dirs;
+                        j.skipped_files = item.skipped_files;
+                        j.elapsed_ms = item.elapsed_ms;
+                        j.avg_bps = if item.bytes > 0 {
+                            ((item.bytes as u128 * 1000) / item.elapsed_ms.max(1) as u128) as u64
+                        } else {
+                            0
+                        };
+                        if !matches!(
+                            j.state,
+                            TransferState::Completed
+                                | TransferState::Skipped
+                                | TransferState::Failed
+                                | TransferState::Cancelled
+                        ) {
+                            if item.single_file_skipped && item.bytes == 0 {
+                                j.state = TransferState::Skipped;
+                            } else if item.single_file_done {
+                                j.state = TransferState::Completed;
+                            } else if item.started {
+                                j.state = TransferState::Transferring;
+                                if live_job_id.is_none() {
+                                    live_job_id = Some(j.id);
+                                }
+                            } else if first_queued_id.is_none() {
+                                first_queued_id = Some(j.id);
+                            }
+                        }
+                    }
+                }
+                let target_id = live_job_id.or(first_queued_id).unwrap_or(job_id);
+                if let Some(j) = jobs.iter_mut().find(|j| j.id == target_id) {
+                    if !live_channels.is_empty() {
+                        if matches!(j.state, TransferState::Connecting | TransferState::Queued) {
+                            j.state = TransferState::Transferring;
+                        }
+                        j.instant_bps = live_bps;
+                        j.channels = live_channels;
+                    }
+                }
+            } else if let Some(stats) = opt_stats {
+                let snap = stats.snapshot();
+                let mut jobs = self.jobs.lock().unwrap();
+                global_sample = jobs
+                    .iter_mut()
                     .find(|j| j.id == job_id)
-                    .and_then(|j| apply_snapshot_to_job(j, &snap, true))
-            };
-            if let Some(mut s) = sample {
+                    .and_then(|j| apply_snapshot_to_job(j, &snap, true));
+            }
+            if let Some(mut s) = global_sample {
                 let global_t = self.chart_clock.elapsed().as_millis() as u64;
                 s.elapsed_ms = global_t;
                 let mut hist = self.chart_history.lock().unwrap();
@@ -855,16 +1015,155 @@ impl AppState {
             }
         }
         let first_job_id = batch[0].0;
+        let batch_entries: Option<Vec<(String, u64)>> =
+            if cfg.parsed_usb_mode() == UsbMode::WinUsb && batch.len() > 1 {
+                let mut seen = std::collections::HashSet::new();
+                let mut entries = Vec::with_capacity(batch.len());
+                let mut ok = true;
+                for (jid, src) in &batch {
+                    let Some(name) = winusb_adb::source_basename(src) else {
+                        ok = false;
+                        break;
+                    };
+                    let key = if cfg!(windows) {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name.to_string()
+                    };
+                    if !seen.insert(key) {
+                        ok = false;
+                        break;
+                    }
+                    entries.push((name.to_string(), *jid));
+                }
+                if ok {
+                    Some(entries)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let batch_progress = batch_entries
+            .map(|entries| Arc::new(winusb_adb::BatchProgress::new(entries)));
         *self.active.lock().unwrap() = Some(ActiveHandle {
             job_id: first_job_id,
             cancel: Arc::clone(&cancel),
             stats: Arc::clone(&stats_slot),
+            batch_progress: batch_progress.clone(),
+            batch_rate: Mutex::new(BatchRateState::new()),
         });
 
         let state = Arc::clone(self);
         thread::Builder::new()
             .name(format!("hfx-batch-{first_job_id}"))
             .spawn(move || {
+                if let Some(bp) = batch_progress {
+                    // Reuse a single WinUSB/HFX2 session for the entire multi-item batch
+                    // (eliminating per-file handshakes, stream teardowns, and 350ms sleeps)
+                    // while keeping individual per-item progress rows in the history list.
+                    let all_sources: Vec<String> =
+                        batch.iter().map(|(_, s)| s.clone()).collect();
+                    let is_push = direction == TransferDirection::Push;
+                    let storage_type = cfg.parsed_storage();
+                    let checksum_mode = cfg.parsed_checksum();
+                    let overwrite = cfg.overwrite_existing;
+                    let channel_addrs = cfg.parsed_channels();
+                    let skipped_counter = Arc::new(AtomicU64::new(0));
+                    let res = winusb_adb::run_winusb_push_or_pull_batch(
+                        is_push,
+                        &channel_addrs,
+                        cfg.streams,
+                        cfg.usb_streams,
+                        cfg.daemon_port,
+                        &all_sources,
+                        &dest,
+                        storage_type,
+                        checksum_mode,
+                        &cfg.token,
+                        Some(stats_slot.clone()),
+                        Some(cancel.clone()),
+                        overwrite,
+                        Some(skipped_counter),
+                        Some(Arc::clone(&bp)),
+                    );
+                    let final_stats = stats_slot.lock().unwrap().take();
+                    let was_cancelled = cancel.load(Ordering::Relaxed);
+                    let final_items = bp.snapshot();
+                    let final_snap = final_stats.as_ref().map(|s| s.snapshot());
+                    let last_job_id = batch.last().map(|(id, _)| *id);
+                    {
+                        let mut jobs = state.jobs.lock().unwrap();
+                        for item in &final_items {
+                            if let Some(j) = jobs.iter_mut().find(|j| j.id == item.job_id) {
+                                j.total_bytes = item.bytes;
+                                j.total_files = item.files;
+                                j.total_dirs = item.dirs;
+                                j.skipped_files = item.skipped_files;
+                                j.elapsed_ms = item.elapsed_ms;
+                                j.avg_bps = if item.bytes > 0 {
+                                    ((item.bytes as u128 * 1000) / item.elapsed_ms.max(1) as u128)
+                                        as u64
+                                } else {
+                                    0
+                                };
+                                if matches!(
+                                    j.state,
+                                    TransferState::Completed | TransferState::Skipped
+                                ) {
+                                    continue;
+                                }
+                                if item.single_file_skipped && item.bytes == 0 {
+                                    j.state = TransferState::Skipped;
+                                    j.error = None;
+                                } else if item.single_file_done {
+                                    j.state = TransferState::Completed;
+                                    j.error = None;
+                                } else {
+                                    match &res {
+                                        Ok(()) => {
+                                            if j.total_bytes == 0
+                                                && j.total_files == 0
+                                                && j.total_dirs == 0
+                                                && j.skipped_files > 0
+                                            {
+                                                j.state = TransferState::Skipped;
+                                            } else {
+                                                j.state = TransferState::Completed;
+                                            }
+                                            j.error = None;
+                                        }
+                                        Err(e) if was_cancelled => {
+                                            j.state = TransferState::Cancelled;
+                                            j.error = Some(e.clone());
+                                        }
+                                        Err(e) => {
+                                            j.state = TransferState::Failed;
+                                            j.error = Some(e.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(snap), Some(lid)) = (final_snap.as_ref(), last_job_id) {
+                            let denom_ms = snap.elapsed.as_millis().max(1) as u64;
+                            if let Some(j) = jobs.iter_mut().find(|j| j.id == lid) {
+                                j.channels = snap
+                                    .channels
+                                    .iter()
+                                    .map(|c| {
+                                        let ch_avg = ((c.bytes as u128 * 1000) / denom_ms as u128)
+                                            as u64;
+                                        (c.label.clone(), c.bytes, ch_avg, c.chunks)
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                    *state.active.lock().unwrap() = None;
+                    return;
+                }
+
                 for (idx, (job_id, src)) in batch.into_iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         let mut jobs = state.jobs.lock().unwrap();

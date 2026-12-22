@@ -28,6 +28,165 @@ pub fn source_basename(src: &str) -> Option<&str> {
     }
 }
 
+/// Splits a protocol relative path into `(top_level_root, is_top_level_file)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[inline]
+pub fn split_rel_root(rel_path: &str) -> (&str, bool) {
+    match rel_path.find(['/', '\\']) {
+        Some(idx) => (&rel_path[..idx], false),
+        None => (rel_path, true),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchItemSnapshot {
+    pub job_id: u64,
+    pub started: bool,
+    pub single_file_done: bool,
+    pub single_file_skipped: bool,
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub skipped_files: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug)]
+struct BatchItemState {
+    job_id: u64,
+    started_at: Option<Instant>,
+    finished_at: Option<Instant>,
+    single_file_done: bool,
+    single_file_skipped: bool,
+    bytes: u64,
+    files: u64,
+    dirs: u64,
+    skipped_files: u64,
+}
+
+/// Thread-safe per-item progress tracker allowing a multi-item batch to share one
+/// reused WinUSB/HFX2 session while still updating each item's row in the history table.
+pub struct BatchProgress {
+    inner: Mutex<HashMap<String, BatchItemState>>,
+    order: Vec<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl BatchProgress {
+    pub fn new(entries: Vec<(String, u64)>) -> Self {
+        let mut map = HashMap::with_capacity(entries.len());
+        let mut order = Vec::with_capacity(entries.len());
+        for (name, job_id) in entries {
+            order.push(name.clone());
+            map.insert(
+                name,
+                BatchItemState {
+                    job_id,
+                    started_at: None,
+                    finished_at: None,
+                    single_file_done: false,
+                    single_file_skipped: false,
+                    bytes: 0,
+                    files: 0,
+                    dirs: 0,
+                    skipped_files: 0,
+                },
+            );
+        }
+        Self {
+            inner: Mutex::new(map),
+            order,
+        }
+    }
+
+    pub fn record_bytes(&self, rel_root: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        if let Some(st) = map.get_mut(rel_root) {
+            st.started_at.get_or_insert(now);
+            st.bytes = st.bytes.saturating_add(bytes);
+        }
+    }
+
+    pub fn record_file_done(&self, rel_root: &str, is_top_level_file: bool) {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        if let Some(st) = map.get_mut(rel_root) {
+            st.started_at.get_or_insert(now);
+            st.files = st.files.saturating_add(1);
+            if is_top_level_file {
+                st.single_file_done = true;
+                st.finished_at.get_or_insert(now);
+            }
+        }
+    }
+
+    pub fn record_bytes_and_file_done(&self, rel_root: &str, bytes: u64, is_top_level_file: bool) {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        if let Some(st) = map.get_mut(rel_root) {
+            st.started_at.get_or_insert(now);
+            st.bytes = st.bytes.saturating_add(bytes);
+            st.files = st.files.saturating_add(1);
+            if is_top_level_file {
+                st.single_file_done = true;
+                st.finished_at.get_or_insert(now);
+            }
+        }
+    }
+
+    pub fn record_dir(&self, rel_root: &str) {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        if let Some(st) = map.get_mut(rel_root) {
+            st.started_at.get_or_insert(now);
+            st.dirs = st.dirs.saturating_add(1);
+        }
+    }
+
+    pub fn record_skipped(&self, rel_root: &str, is_top_level_file: bool) {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap();
+        if let Some(st) = map.get_mut(rel_root) {
+            st.skipped_files = st.skipped_files.saturating_add(1);
+            if is_top_level_file {
+                st.single_file_skipped = true;
+                st.finished_at.get_or_insert(now);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<BatchItemSnapshot> {
+        let now = Instant::now();
+        let map = self.inner.lock().unwrap();
+        let mut out = Vec::with_capacity(self.order.len());
+        for key in &self.order {
+            if let Some(st) = map.get(key) {
+                let elapsed_ms = match (st.started_at, st.finished_at) {
+                    (Some(s), Some(e)) => e.saturating_duration_since(s).as_millis() as u64,
+                    (Some(s), None) => now.saturating_duration_since(s).as_millis() as u64,
+                    _ => 0,
+                };
+                out.push(BatchItemSnapshot {
+                    job_id: st.job_id,
+                    started: st.started_at.is_some(),
+                    single_file_done: st.single_file_done,
+                    single_file_skipped: st.single_file_skipped,
+                    bytes: st.bytes,
+                    files: st.files,
+                    dirs: st.dirs,
+                    skipped_files: st.skipped_files,
+                    elapsed_ms,
+                });
+            }
+        }
+        out
+    }
+}
+
 #[cfg(not(windows))]
 pub fn run_winusb_push_or_pull(
     _is_push: bool,
@@ -66,10 +225,34 @@ pub fn run_winusb_push_or_pull_with_stats(
     Err("--usb-mode winusb is only supported on Windows".into())
 }
 
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_winusb_push_or_pull_batch(
+    _is_push: bool,
+    _wifi_addrs: &[String],
+    _wifi_streams: usize,
+    _usb_streams: usize,
+    _port: u16,
+    _sources: &[String],
+    _dest: &str,
+    _storage_type: hybridfilexfer_core::protocol::StorageType,
+    _checksum_mode: hybridfilexfer_core::protocol::ChecksumMode,
+    _token: &str,
+    _stats_slot: Option<
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<hybridfilexfer_core::stats::TransferStats>>>>,
+    >,
+    _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    _overwrite: bool,
+    _skipped_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    _batch_progress: Option<std::sync::Arc<BatchProgress>>,
+) -> Result<(), String> {
+    Err("--usb-mode winusb is only supported on Windows".into())
+}
+
 #[cfg(windows)]
 pub use imp::{
-    run_winusb_push_or_pull, run_winusb_push_or_pull_with_stats, winusb_connect_and_launch,
-    winusb_delete, winusb_delete_batch, winusb_list_dir, winusb_mkdir,
+    run_winusb_push_or_pull, run_winusb_push_or_pull_batch, run_winusb_push_or_pull_with_stats,
+    winusb_connect_and_launch, winusb_delete, winusb_delete_batch, winusb_list_dir, winusb_mkdir,
 };
 
 #[cfg(windows)]
@@ -1902,6 +2085,8 @@ mod imp {
         file: RwLock<Option<File>>,
         part_path: PathBuf,
         final_path: PathBuf,
+        rel_root: String,
+        is_top_file: bool,
         total_size: u64,
         mtime_ms: i64,
         ranges: Mutex<IntervalSet>,
@@ -2090,10 +2275,13 @@ mod imp {
                 f.set_len(meta.size)?;
                 (f, IntervalSet::new())
             };
+            let (rel_root_s, is_top_file) = super::split_rel_root(&meta.rel_path);
             let entry = Arc::new(OpenFileEntry {
                 file: RwLock::new(Some(file)),
                 part_path: part,
                 final_path: abs,
+                rel_root: rel_root_s.to_string(),
+                is_top_file,
                 total_size: meta.size,
                 mtime_ms: meta.mtime_ms,
                 ranges: Mutex::new(initial_set),
@@ -2180,6 +2368,7 @@ mod imp {
             table: &SharedFileTable,
             channel_idx: usize,
             stats: &TransferStats,
+            batch_progress: Option<&super::BatchProgress>,
         ) -> io::Result<()> {
             let mut owned_buf: Option<Vec<u8>> = None;
             let (data, owns_buf): (&[u8], bool) = if self.pos >= self.buf.len() {
@@ -2309,6 +2498,9 @@ mod imp {
                                     stats.channels[channel_idx]
                                         .record_chunk(take as u64, start.elapsed());
                                     stats.add_bytes(take as u64);
+                                    if let Some(bp) = batch_progress {
+                                        bp.record_bytes(&entry.rel_root, take as u64);
+                                    }
                                 }
                             }
                         }
@@ -2339,8 +2531,20 @@ mod imp {
                         FrameType::FileMeta => {
                             let meta = FileMetaPayload::decode(&self.meta_acc)?;
                             match table.register_file(hdr.file_id, &meta)? {
-                                RegisterResult::EmptyCreated => stats.add_file(),
-                                RegisterResult::Open | RegisterResult::AlreadyCompleted => {}
+                                RegisterResult::EmptyCreated => {
+                                    stats.add_file();
+                                    if let Some(bp) = batch_progress {
+                                        let (root, is_top) = super::split_rel_root(&meta.rel_path);
+                                        bp.record_file_done(root, is_top);
+                                    }
+                                }
+                                RegisterResult::Open => {}
+                                RegisterResult::AlreadyCompleted => {
+                                    if let Some(bp) = batch_progress {
+                                        let (root, is_top) = super::split_rel_root(&meta.rel_path);
+                                        bp.record_file_done(root, is_top);
+                                    }
+                                }
                             }
                             self.meta_acc.clear();
                         }
@@ -2353,6 +2557,9 @@ mod imp {
                                     )? {
                                         table.mark_completed(hdr.file_id);
                                         stats.add_file();
+                                        if let Some(bp) = batch_progress {
+                                            bp.record_file_done(&entry.rel_root, entry.is_top_file);
+                                        }
                                     }
                                 }
                             }
@@ -2372,6 +2579,10 @@ mod imp {
                                 let abs = safe_join(&table.dest_root, &rel)?;
                                 fs::create_dir_all(abs)?;
                                 stats.add_dir();
+                                if let Some(bp) = batch_progress {
+                                    let (root, _) = super::split_rel_root(&rel);
+                                    bp.record_dir(root);
+                                }
                             }
                             self.meta_acc.clear();
                         }
@@ -2417,6 +2628,10 @@ mod imp {
                                 fs::rename(&part, &abs)?;
                                 stats.add_bytes(sz as u64);
                                 stats.add_file();
+                                if let Some(bp) = batch_progress {
+                                    let (root, is_top) = super::split_rel_root(&rel);
+                                    bp.record_bytes_and_file_done(root, sz as u64, is_top);
+                                }
                             }
                             self.meta_acc.clear();
                         }
@@ -2657,6 +2872,43 @@ mod imp {
         overwrite: bool,
         skipped_counter: Option<Arc<AtomicU64>>,
     ) -> Result<(), String> {
+        run_winusb_push_or_pull_batch(
+            is_push,
+            wifi_addrs,
+            wifi_streams,
+            usb_streams,
+            port,
+            sources,
+            dest,
+            storage_type,
+            checksum_mode,
+            token,
+            stats_slot,
+            cancel,
+            overwrite,
+            skipped_counter,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_winusb_push_or_pull_batch(
+        is_push: bool,
+        wifi_addrs: &[String],
+        wifi_streams: usize,
+        usb_streams: usize,
+        port: u16,
+        sources: &[String],
+        dest: &str,
+        storage_type: StorageType,
+        checksum_mode: ChecksumMode,
+        token: &str,
+        stats_slot: Option<Arc<Mutex<Option<Arc<TransferStats>>>>>,
+        cancel: Option<Arc<AtomicBool>>,
+        overwrite: bool,
+        skipped_counter: Option<Arc<AtomicU64>>,
+        batch_progress: Option<Arc<super::BatchProgress>>,
+    ) -> Result<(), String> {
         let is_cancelled = || {
             cancel
                 .as_deref()
@@ -2875,6 +3127,11 @@ mod imp {
                                             hybridfilexfer_core::resume::FileResumeState::Complete
                                         ) {
                                             skipped_n += 1;
+                                            if let Some(bp) = &batch_progress {
+                                                let (root, is_top) =
+                                                    super::split_rel_root(&cand.rel_path);
+                                                bp.record_skipped(root, is_top);
+                                            }
                                         }
                                         resume_map.insert(cand.rel_path, st);
                                     }
@@ -2930,17 +3187,21 @@ mod imp {
                             ]
                         } else {
                             let st = inspect_resume_states(&dest_root, &candidates);
+                            let mut skipped_n = 0u64;
+                            for (cand, s) in candidates.iter().zip(st.iter()) {
+                                if matches!(
+                                    s,
+                                    hybridfilexfer_core::resume::FileResumeState::Complete
+                                ) {
+                                    skipped_n += 1;
+                                    if let Some(bp) = &batch_progress {
+                                        let (root, is_top) = super::split_rel_root(&cand.rel_path);
+                                        bp.record_skipped(root, is_top);
+                                    }
+                                }
+                            }
                             if let Some(c) = &skipped_counter {
-                                let n = st
-                                    .iter()
-                                    .filter(|s| {
-                                        matches!(
-                                            s,
-                                            hybridfilexfer_core::resume::FileResumeState::Complete
-                                        )
-                                    })
-                                    .count() as u64;
-                                c.fetch_add(n, Ordering::Relaxed);
+                                c.fetch_add(skipped_n, Ordering::Relaxed);
                             }
                             st
                         };
@@ -2991,6 +3252,7 @@ mod imp {
                 Arc::clone(&stats),
                 cancel.clone(),
                 resume_map,
+                batch_progress.clone(),
             )
         } else {
             run_winusb_pull_decoupled(
@@ -3006,6 +3268,7 @@ mod imp {
                 PathBuf::from(dest),
                 Arc::clone(&stats),
                 cancel.clone(),
+                batch_progress.clone(),
             )
         };
 
@@ -3144,6 +3407,7 @@ mod imp {
         dest_root: PathBuf,
         stats: Arc<TransferStats>,
         cancel: Option<Arc<AtomicBool>>,
+        batch_progress: Option<Arc<super::BatchProgress>>,
     ) -> io::Result<()> {
         let usb_streams = usb_remote_ids.len();
         let table = Arc::new(SharedFileTable::new(dest_root));
@@ -3407,6 +3671,7 @@ mod imp {
             let stats_usb = Arc::clone(&stats);
             let free_tx_writer = free_tx.clone();
             let cancel_writer = cancel.clone();
+            let bp_writer = batch_progress.clone();
             let wh = thread::Builder::new()
                 .name(format!("hfx-winusb-w{s_idx}"))
                 .spawn(move || -> io::Result<()> {
@@ -3424,9 +3689,13 @@ mod imp {
                             RxPacket::Data { stream_idx, buf } => {
                                 if !stream_dead {
                                     let was_done = parser.done;
-                                    if let Err(e) =
-                                        parser.feed(&buf, &table_usb, stream_idx, &stats_usb)
-                                    {
+                                    if let Err(e) = parser.feed(
+                                        &buf,
+                                        &table_usb,
+                                        stream_idx,
+                                        &stats_usb,
+                                        bp_writer.as_deref(),
+                                    ) {
                                         let _ = free_tx_writer.send(buf);
                                         return Err(e);
                                     }
@@ -3459,6 +3728,7 @@ mod imp {
             let c_wifi = cancel.clone();
             let clean_eos_wifi = Arc::clone(&clean_eos_count);
             let done_ok_wifi = Arc::clone(&remote_done_ok);
+            let bp_wifi = batch_progress.clone();
             let h = thread::spawn(move || -> (Option<io::Error>, bool) {
                 configure_data_timeouts(&stream);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -3516,7 +3786,7 @@ mod imp {
                     if n == 0 {
                         break;
                     }
-                    if let Err(e) = parser.feed(&tmp[..n], &tbl, ch_idx, &st) {
+                    if let Err(e) = parser.feed(&tmp[..n], &tbl, ch_idx, &st, bp_wifi.as_deref()) {
                         return (Some(e), true);
                     }
                 }
@@ -3613,6 +3883,7 @@ mod imp {
         stats: Arc<TransferStats>,
         cancel: Option<Arc<AtomicBool>>,
         resume_map: ResumeMap,
+        batch_progress: Option<Arc<super::BatchProgress>>,
     ) -> io::Result<()> {
         let usb_streams = usb_remote_ids.len();
         let total_channels = usb_streams + wifi_chans.len();
@@ -3745,6 +4016,7 @@ mod imp {
             let q = Arc::clone(&queue);
             let st = Arc::clone(&stats);
             let c_wifi = cancel.clone();
+            let bp_wifi = batch_progress.clone();
             let h = thread::spawn(move || -> PushWorkerOutcome {
                 configure_data_timeouts(&stream);
                 let mut announced_files: HashSet<u32> = HashSet::new();
@@ -3808,6 +4080,12 @@ mod imp {
                                 return fail_wifi(WorkItem::DirBatch(dirs), &replay_ring, e);
                             }
                             st.total_dirs.fetch_add(dirs.len() as u64, Ordering::Relaxed);
+                            if let Some(bp) = &bp_wifi {
+                                for d in &dirs {
+                                    let (root, _) = super::split_rel_root(&d.rel_path);
+                                    bp.record_dir(root);
+                                }
+                            }
                             q.mark_item_done();
                         }
                         WorkItem::EmptyFile(meta) => {
@@ -3844,6 +4122,10 @@ mod imp {
                             }
                             if q.mark_file_finished(meta.file_id) {
                                 st.add_file();
+                                if let Some(bp) = &bp_wifi {
+                                    let (root, is_top) = super::split_rel_root(&meta.rel_path);
+                                    bp.record_file_done(root, is_top);
+                                }
                             }
                             q.mark_item_done();
                         }
@@ -3910,6 +4192,12 @@ mod imp {
                             st.channels[ch_idx].record_chunk(tot, t0.elapsed());
                             st.add_bytes(tot);
                             st.total_files.fetch_add(files.len() as u64, Ordering::Relaxed);
+                            if let Some(bp) = &bp_wifi {
+                                for sf in &files {
+                                    let (root, is_top) = super::split_rel_root(&sf.rel_path);
+                                    bp.record_bytes_and_file_done(root, sf.size, is_top);
+                                }
+                            }
                             q.mark_item_done();
                         }
                         WorkItem::DataChunk(chunk) => {
@@ -4030,7 +4318,14 @@ mod imp {
                             }
                             st.channels[ch_idx].record_chunk(chunk.len as u64, t0.elapsed());
                             st.add_bytes(chunk.len as u64);
-                            if chunk.is_last_chunk && q.mark_file_finished(chunk.meta.file_id) {
+                            if let Some(bp) = &bp_wifi {
+                                let (root, is_top) = super::split_rel_root(&chunk.meta.rel_path);
+                                bp.record_bytes(root, chunk.len as u64);
+                                if chunk.is_last_chunk && q.mark_file_finished(chunk.meta.file_id) {
+                                    st.add_file();
+                                    bp.record_file_done(root, is_top);
+                                }
+                            } else if chunk.is_last_chunk && q.mark_file_finished(chunk.meta.file_id) {
                                 st.add_file();
                             }
                             replay_bytes = replay_bytes.saturating_add(chunk.len as u64);
@@ -4292,10 +4587,17 @@ mod imp {
                     let _ = usb.send_msg(A_WRTE, data_local_base, usb_remote_ids[0], &f)?;
                     usb_budgets[0] -= f.len() as i64;
                     stats.total_dirs.fetch_add(dirs.len() as u64, Ordering::Relaxed);
+                    if let Some(bp) = &batch_progress {
+                        for d in &dirs {
+                            let (root, _) = super::split_rel_root(&d.rel_path);
+                            bp.record_dir(root);
+                        }
+                    }
                     queue.mark_item_done();
                     Ok(())
                 }
                 WorkItem::EmptyFile(meta) => {
+                    let rel_path_for_bp = meta.rel_path.clone();
                     if !usb_announced.contains(&meta.file_id) {
                         flush_all(&mut tx_slots)?;
                         let mp = FileMetaPayload {
@@ -4315,6 +4617,10 @@ mod imp {
                     }
                     if queue.mark_file_finished(meta.file_id) {
                         stats.add_file();
+                        if let Some(bp) = &batch_progress {
+                            let (root, is_top) = super::split_rel_root(&rel_path_for_bp);
+                            bp.record_file_done(root, is_top);
+                        }
                     }
                     queue.mark_item_done();
                     Ok(())
@@ -4367,6 +4673,12 @@ mod imp {
                     }
                     stats.add_bytes(tot);
                     stats.total_files.fetch_add(files.len() as u64, Ordering::Relaxed);
+                    if let Some(bp) = &batch_progress {
+                        for sf in &files {
+                            let (root, is_top) = super::split_rel_root(&sf.rel_path);
+                            bp.record_bytes_and_file_done(root, sf.size, is_top);
+                        }
+                    }
                     queue.mark_item_done();
                     Ok(())
                 }
@@ -4460,6 +4772,10 @@ mod imp {
                         )?;
                         stats.channels[s].record_chunk(plen as u64, t0.elapsed());
                         stats.add_bytes(plen as u64);
+                        if let Some(bp) = &batch_progress {
+                            let (root, _) = super::split_rel_root(&chunk.meta.rel_path);
+                            bp.record_bytes(root, plen as u64);
+                        }
                         usb_win_bytes += plen as u64;
                         let win_ms = usb_win_start.elapsed().as_millis() as u64;
                         if win_ms >= 200 {
@@ -4474,6 +4790,10 @@ mod imp {
                     }
                     if chunk.is_last_chunk && queue.mark_file_finished(chunk.meta.file_id) {
                         stats.add_file();
+                        if let Some(bp) = &batch_progress {
+                            let (root, is_top) = super::split_rel_root(&chunk.meta.rel_path);
+                            bp.record_file_done(root, is_top);
+                        }
                     }
                     usb_replay_bytes = usb_replay_bytes.saturating_add(chunk.len as u64);
                     usb_replay_ring.push_back(chunk);
