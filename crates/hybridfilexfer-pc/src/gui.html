@@ -372,6 +372,7 @@
   .st-failed, .st-cancelled { color: #fca5a5; }
   .st-transferring, .st-connecting { color: #7dd3fc; }
   .st-queued { color: #fde68a; }
+  tbody tr.hist-active { background: rgba(56, 189, 248, 0.08); }
 
   /* Modal */
   .modal-bg {
@@ -506,6 +507,10 @@
       </label>
       <span id="modeSummary" style="color:var(--muted);font-family:var(--mono);font-size:11.5px"></span>
       <button class="btn-danger" id="btnCancel" style="display:none" onclick="cancelActive()">取消传输</button>
+      <label id="lblFollowHist" style="display:none;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none" title="传输进行中时自动滚动定位到当前正在传输的文件">
+        <input type="checkbox" id="chkFollowHist" checked onchange="toggleHistFollow(this.checked)" />
+        跟随当前
+      </label>
       <button id="btnClearHist" style="display:none" onclick="clearHistory()">清空记录</button>
     </div>
   </div>
@@ -636,6 +641,8 @@ let state = {
   local: { path: '', parent: null, entries: [], selected: new Set() },
   remote: { path: '', entries: [], selected: new Set(), connected: false },
   tab: 'live',
+  histFollow: true,
+  lastFollowedJobId: null,
   pollTimer: null,
 };
 
@@ -983,8 +990,55 @@ function switchTab(tab) {
   el('tabHist').classList.toggle('active', tab === 'hist');
   el('livePanel').style.display = tab === 'live' ? 'grid' : 'none';
   el('histPanel').style.display = tab === 'hist' ? 'block' : 'none';
+  el('lblFollowHist').style.display = tab === 'hist' ? 'inline-flex' : 'none';
   el('btnClearHist').style.display = tab === 'hist' ? 'inline-block' : 'none';
-  if (tab === 'live') renderChart(lastChartJob);
+  if (tab === 'live') {
+    renderChart(lastChartJob);
+  } else if (state.histFollow) {
+    scrollToActiveJob(true);
+  }
+}
+
+let suppressHistScrollUntil = 0;
+let lastAutoScrollTop = null;
+function setHistFollow(on) {
+  state.histFollow = !!on;
+  const chk = el('chkFollowHist');
+  if (chk) chk.checked = state.histFollow;
+}
+
+function toggleHistFollow(checked) {
+  setHistFollow(checked);
+  if (state.histFollow) {
+    state.lastFollowedJobId = null;
+    scrollToActiveJob(true);
+  }
+}
+
+function scrollToActiveJob(force = false) {
+  if (state.tab !== 'hist') return;
+  const panel = el('histPanel');
+  if (!panel || panel.style.display === 'none') return;
+  const active = (state.jobs || []).find(j => j.state === 'connecting' || j.state === 'transferring')
+    || (state.jobs || []).find(j => j.state === 'queued');
+  if (!active) return;
+  if (!force && state.lastFollowedJobId === active.id) return;
+  const tr = panel.querySelector(`tr[data-job-id="${active.id}"]`);
+  if (!tr) return;
+  const pRect = panel.getBoundingClientRect();
+  const rRect = tr.getBoundingClientRect();
+  const thead = panel.querySelector('thead');
+  const headH = thead ? thead.getBoundingClientRect().height : 0;
+  const visibleCenter = pRect.top + headH + (panel.clientHeight - headH) / 2;
+  const rowCenter = rRect.top + rRect.height / 2;
+  const maxScroll = Math.max(0, panel.scrollHeight - panel.clientHeight);
+  const nextTop = Math.max(0, Math.min(maxScroll, panel.scrollTop + (rowCenter - visibleCenter)));
+  state.lastFollowedJobId = active.id;
+  if (Math.abs(nextTop - panel.scrollTop) > 1) {
+    suppressHistScrollUntil = Date.now() + 150;
+    lastAutoScrollTop = nextTop;
+    panel.scrollTop = nextTop;
+  }
 }
 
 function stateLabel(s) {
@@ -1205,11 +1259,14 @@ function renderJobs() {
   }
   renderChart(latest);
 
+  const histPanel = el('histPanel');
+  const prevScrollTop = histPanel.scrollTop;
   const hb = el('histBody');
   hb.innerHTML = '';
   for (const j of jobs) {
     const tr = document.createElement('tr');
-    const errAttr = j.error ? ` title="${j.error.replace(/"/g,'&quot;')}"` : '';
+    tr.dataset.jobId = j.id;
+    if (active && j.id === active.id) tr.classList.add('hist-active');
     const srcLabel = formatSources(j.sources);
     const srcFull = (j.sources || []).join('\n').replace(/"/g, '&quot;');
     const dirBadge = j.direction === 'push'
@@ -1229,6 +1286,16 @@ function renderJobs() {
       <td class="col-size">${(j.elapsed_ms/1000).toFixed(2)}s</td>
       <td class="st-${j.state}"${stTitle}>${stText}</td>`;
     hb.appendChild(tr);
+  }
+  if (histPanel.scrollTop !== prevScrollTop) {
+    suppressHistScrollUntil = Date.now() + 60;
+    lastAutoScrollTop = prevScrollTop;
+    histPanel.scrollTop = prevScrollTop;
+  }
+  if (state.tab === 'hist' && state.histFollow && (active || queued)) {
+    scrollToActiveJob(false);
+  } else if (!active && !queued) {
+    state.lastFollowedJobId = null;
   }
   return Boolean(active || queued);
 }
@@ -1271,6 +1338,16 @@ async function pollState() {
 }
 
 async function init() {
+  const histPanel = el('histPanel');
+  if (histPanel) {
+    histPanel.addEventListener('scroll', () => {
+      if (state.tab !== 'hist' || !state.histFollow) return;
+      if (Date.now() < suppressHistScrollUntil) return;
+      if (lastAutoScrollTop !== null && Math.abs(histPanel.scrollTop - lastAutoScrollTop) <= 4) return;
+      const hasActive = (state.jobs || []).some(j => j.state === 'connecting' || j.state === 'transferring' || j.state === 'queued');
+      if (hasActive) setHistFollow(false);
+    }, { passive: true });
+  }
   await loadRoots();
   const res = await api('/api/state');
   state.config = res.config || {};
