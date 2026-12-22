@@ -13,6 +13,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -46,9 +47,11 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
     private TextView statusPill;
     private TextView ipText;
     private TextView permText;
+    private TextView batteryText;
     private ScrollView logScroll;
     private TextView logView;
     private Button permBtn;
+    private Button batteryBtn;
     private Button toggleBtn;
     private EditText portInput;
     private EditText rootInput;
@@ -146,7 +149,26 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         permBtn.setTextColor(TEXT);
         permBtn.setBackground(roundRect(FIELD, BORDER, 8));
         permBtn.setOnClickListener(v -> requestAllFilesPermission());
-        permCard.addView(permBtn, matchWrap());
+        permCard.addView(permBtn, matchWrapBottom(8));
+
+        batteryText = new TextView(this);
+        batteryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        batteryText.setPadding(0, dp(2), 0, dp(6));
+        permCard.addView(batteryText);
+
+        batteryBtn = new Button(this);
+        batteryBtn.setAllCaps(false);
+        batteryBtn.setText("允许后台运行（忽略电池优化）");
+        batteryBtn.setTextColor(TEXT);
+        batteryBtn.setBackground(roundRect(FIELD, BORDER, 8));
+        batteryBtn.setOnClickListener(v -> requestIgnoreBatteryOptimizations());
+        permCard.addView(batteryBtn, matchWrapBottom(4));
+
+        TextView bgHint = new TextView(this);
+        bgHint.setText("小米 / HyperOS 建议在应用信息中将省电策略设为「无限制」，避免切后台或锁屏后被冻结");
+        bgHint.setTextColor(MUTED);
+        bgHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        permCard.addView(bgHint, matchWrap());
 
         // Config Card
         LinearLayout cfgCard = makeCard(root);
@@ -386,6 +408,32 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
             permText.setText("存储权限：未授予（读写 /sdcard 需要开启所有文件访问）");
             permText.setTextColor(Color.parseColor("#FCD34D"));
             permBtn.setVisibility(View.VISIBLE);
+        }
+
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        boolean ignoring = pm == null || pm.isIgnoringBatteryOptimizations(getPackageName());
+        if (ignoring) {
+            batteryText.setText("后台保活：已忽略电池优化 ✓");
+            batteryText.setTextColor(Color.parseColor("#86EFAC"));
+            batteryBtn.setVisibility(View.GONE);
+        } else {
+            batteryText.setText("后台保活：未忽略电池优化（后台/锁屏可能断开）");
+            batteryText.setTextColor(Color.parseColor("#FCD34D"));
+            batteryBtn.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void requestIgnoreBatteryOptimizations() {
+        try {
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "请在系统设置中手动关闭电池优化", Toast.LENGTH_SHORT).show();
+            }
         }
     }
 

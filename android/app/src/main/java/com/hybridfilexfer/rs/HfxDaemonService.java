@@ -5,9 +5,12 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -37,6 +40,8 @@ public class HfxDaemonService extends Service {
     private static final ArrayDeque<String> logLines = new ArrayDeque<>();
     private static volatile Listener listener;
     private static Process daemonProc;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     public static boolean isRunning() {
         return running;
@@ -111,7 +116,56 @@ public class HfxDaemonService extends Service {
 
         startForeground(NOTIF_ID, buildNotification("正在启动 HFX2 服务 (端口 " + port + ")..."));
         startDaemon(port, root.trim(), storage, checksum);
-        return START_NOT_STICKY;
+        return START_REDELIVER_INTENT;
+    }
+
+    private void acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HybridFileXfer:DaemonWakeLock");
+                    wakeLock.setReferenceCounted(false);
+                }
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
+        } catch (Exception e) {
+            appendLog("[WARN] WakeLock acquire failed: " + e.getMessage());
+        }
+        try {
+            if (wifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                            : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, "HybridFileXfer:DaemonWifiLock");
+                    wifiLock.setReferenceCounted(false);
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Exception e) {
+            appendLog("[WARN] WifiLock acquire failed: " + e.getMessage());
+        }
+    }
+
+    private void releaseLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private synchronized void startDaemon(int port, String root, String storage, String checksum) {
@@ -146,6 +200,11 @@ public class HfxDaemonService extends Service {
             final Process proc = pb.start();
             daemonProc = proc;
             running = true;
+            acquireLocks();
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                appendLog("[WARN] 未忽略电池优化，锁屏/后台可能被系统冻结");
+            }
             statusSummary = "监听 0.0.0.0:" + port + " · " + checksum;
             appendLog("[OK] started: port=" + port + " root=" + root + " storage=" + storage + " checksum=" + checksum);
             updateNotification("HFX2 运行中 · 端口 " + port);
@@ -173,6 +232,7 @@ public class HfxDaemonService extends Service {
                     if (daemonProc == proc) {
                         daemonProc = null;
                         running = false;
+                        releaseLocks();
                         statusSummary = lastErr != null ? lastErr : "已停止 (exit=" + code + ")";
                         appendLog("[EXIT] " + statusSummary + " code=" + code);
                         updateNotification(statusSummary);
@@ -197,6 +257,7 @@ public class HfxDaemonService extends Service {
             appendLog("[INFO] stopping daemon...");
         }
         running = false;
+        releaseLocks();
         statusSummary = "已停止";
         notifyListener();
     }
