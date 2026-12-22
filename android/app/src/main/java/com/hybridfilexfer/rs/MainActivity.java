@@ -51,7 +51,6 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
     private Button toggleBtn;
     private EditText portInput;
     private EditText rootInput;
-    private EditText tokenInput;
     private SharedPreferences prefs;
 
     @Override
@@ -59,10 +58,15 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
 
+        ScrollView pageScroll = new ScrollView(this);
+        pageScroll.setFillViewport(true);
+        pageScroll.setBackgroundColor(BG);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
-        root.setPadding(dp(16), dp(18), dp(16), dp(16));
+        root.setPadding(dp(14), dp(14), dp(14), dp(16));
+        pageScroll.addView(root, matchWrap());
 
         // Header
         LinearLayout header = new LinearLayout(this);
@@ -71,7 +75,7 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        hLp.bottomMargin = dp(14);
+        hLp.bottomMargin = dp(10);
         root.addView(header, hLp);
 
         TextView title = new TextView(this);
@@ -113,10 +117,10 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         ctrlCard.addView(ipText);
 
         TextView hint = new TextView(this);
-        hint.setText("点击上方地址即可复制 · 电脑端填入此地址或执行 adb forward tcp:5741 tcp:5741");
+        hint.setText("点击上方地址即可复制 · 电脑端通过 USB 自动连接并协商 WiFi 加速");
         hint.setTextColor(MUTED);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        hint.setPadding(0, dp(4), 0, dp(12));
+        hint.setPadding(0, dp(4), 0, dp(10));
         ctrlCard.addView(hint);
 
         toggleBtn = new Button(this);
@@ -172,25 +176,18 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
             }
         }));
 
-        addLabel(cfgCard, "配对 Token (可选，留空免密；仅 WiFi 局域网防误连)");
-        tokenInput = makeInput(prefs.getString("token", ""));
-        cfgCard.addView(tokenInput, matchWrapBottom(8));
-
         TextView autoHint = new TextView(this);
-        autoHint.setText("校验策略由电脑端统一控制 · 手机端固定 UFS/SSD 并行直写");
+        autoHint.setText("通道与校验策略由电脑端通过 USB 自动协商 · 手机端固定 UFS/SSD 并行直写");
         autoHint.setTextColor(MUTED);
         autoHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         cfgCard.addView(autoHint, matchWrap());
 
-        // Logs Card (fills remaining space; only logs scroll internally)
+        // Logs Card (guaranteed visible height on small / high-DPI screens)
         LinearLayout logCard = new LinearLayout(this);
         logCard.setOrientation(LinearLayout.VERTICAL);
-        logCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+        logCard.setPadding(dp(12), dp(12), dp(12), dp(12));
         logCard.setBackground(roundRect(CARD, BORDER, 12));
-        LinearLayout.LayoutParams lcLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        );
-        root.addView(logCard, lcLp);
+        root.addView(logCard, matchWrap());
 
         LinearLayout logHead = new LinearLayout(this);
         logHead.setOrientation(LinearLayout.HORIZONTAL);
@@ -215,8 +212,18 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         ScrollView logScroll = new ScrollView(this);
         logScroll.setFillViewport(true);
         logScroll.setBackground(roundRect(Color.parseColor("#0D1426"), BORDER, 8));
+        logScroll.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN
+                    || ev.getAction() == android.view.MotionEvent.ACTION_MOVE) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            } else if (ev.getAction() == android.view.MotionEvent.ACTION_UP
+                    || ev.getAction() == android.view.MotionEvent.ACTION_CANCEL) {
+                v.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            return false;
+        });
         logCard.addView(logScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(220)
         ));
 
         logView = new TextView(this);
@@ -227,7 +234,7 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         logView.setTextIsSelectable(true);
         logScroll.addView(logView, matchWrap());
 
-        setContentView(root);
+        setContentView(pageScroll);
         refreshPermissionUi();
         refreshIp();
         renderState(HfxDaemonService.isRunning(), HfxDaemonService.getStatusSummary(), HfxDaemonService.getLogsText());
@@ -309,12 +316,10 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         String root = rootInput.getText().toString().trim();
         String storage = "ssd";
         String checksum = "none";
-        String token = tokenInput.getText().toString().trim();
 
         prefs.edit()
                 .putInt("port", port)
                 .putString("root", root)
-                .putString("token", token)
                 .apply();
 
         Intent start = new Intent(this, HfxDaemonService.class);
@@ -323,7 +328,6 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
         start.putExtra(HfxDaemonService.EXTRA_ROOT, root);
         start.putExtra(HfxDaemonService.EXTRA_STORAGE, storage);
         start.putExtra(HfxDaemonService.EXTRA_CHECKSUM, checksum);
-        start.putExtra(HfxDaemonService.EXTRA_TOKEN, token);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(start);
@@ -400,12 +404,12 @@ public class MainActivity extends Activity implements HfxDaemonService.Listener 
     private LinearLayout makeCard(LinearLayout parent) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        card.setPadding(dp(12), dp(12), dp(12), dp(12));
         card.setBackground(roundRect(CARD, BORDER, 12));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        lp.bottomMargin = dp(12);
+        lp.bottomMargin = dp(10);
         parent.addView(card, lp);
         return card;
     }

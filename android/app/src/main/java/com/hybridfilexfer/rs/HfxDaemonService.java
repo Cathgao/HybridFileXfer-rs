@@ -23,7 +23,6 @@ public class HfxDaemonService extends Service {
     public static final String EXTRA_ROOT = "root";
     public static final String EXTRA_STORAGE = "storage";
     public static final String EXTRA_CHECKSUM = "checksum";
-    public static final String EXTRA_TOKEN = "token";
 
     private static final String CHANNEL_ID = "hfx_daemon_channel";
     private static final int NOTIF_ID = 5741;
@@ -104,7 +103,6 @@ public class HfxDaemonService extends Service {
         String root = intent != null ? intent.getStringExtra(EXTRA_ROOT) : null;
         String storage = intent != null ? intent.getStringExtra(EXTRA_STORAGE) : "ssd";
         String checksum = intent != null ? intent.getStringExtra(EXTRA_CHECKSUM) : "none";
-        String token = intent != null ? intent.getStringExtra(EXTRA_TOKEN) : "";
 
         if (root == null || root.trim().isEmpty()) {
             File ext = getExternalFilesDir(null);
@@ -112,11 +110,11 @@ public class HfxDaemonService extends Service {
         }
 
         startForeground(NOTIF_ID, buildNotification("正在启动 HFX2 服务 (端口 " + port + ")..."));
-        startDaemon(port, root.trim(), storage, checksum, token != null ? token.trim() : "");
+        startDaemon(port, root.trim(), storage, checksum);
         return START_NOT_STICKY;
     }
 
-    private synchronized void startDaemon(int port, String root, String storage, String checksum, String token) {
+    private synchronized void startDaemon(int port, String root, String storage, String checksum) {
         stopDaemon();
 
         String binPath = getApplicationInfo().nativeLibraryDir + "/libhfx_daemon.so";
@@ -141,10 +139,6 @@ public class HfxDaemonService extends Service {
         cmd.add("hdd".equals(storage) ? "hdd" : "ssd");
         cmd.add("--checksum");
         cmd.add("fast32".equals(checksum) ? "fast32" : "none");
-        if (!token.isEmpty()) {
-            cmd.add("--token");
-            cmd.add(token);
-        }
 
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);

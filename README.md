@@ -2,6 +2,10 @@
 
 ### 原项目：[weixiansen574/HybridFileXfer](https://github.com/weixiansen574/HybridFileXfer)
 
+> [!CAUTION]
+> 项目正在快速迭代，务必保持双端版本一致，以避免潜在的问题
+
+
 使用 Rust 重写的多轨快传工具，基于 **HFX2** 零拷贝二进制协议，交付两个产物：
 - **Android APK**：`dist/hybridfilexfer-rs.apk`
 - **Windows 客户端**：`dist/hybridfilexfer-pc.exe`（默认启动 Web GUI，也支持 CLI）

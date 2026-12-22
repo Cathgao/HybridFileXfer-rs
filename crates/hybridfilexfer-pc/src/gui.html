@@ -549,10 +549,6 @@
           <option value="none">none (极速零拷贝 sendfile)</option>
         </select>
       </div>
-      <div class="field full">
-        <label>配对 Token (可选)</label>
-        <input id="cfgToken" placeholder="留空免密" />
-      </div>
     </div>
     <div class="modal-foot">
       <button onclick="closeSettings()">取消</button>
@@ -837,7 +833,6 @@ function openSettings() {
   el('cfgUsbStreams').value = c.usb_streams || 4;
   el('cfgStorage').value = c.storage_type || 'ssd';
   el('cfgChecksum').value = c.checksum_mode || 'fast32';
-  el('cfgToken').value = c.token || '';
   el('settingsModal').classList.add('open');
 }
 function closeSettings() { el('settingsModal').classList.remove('open'); }
@@ -850,7 +845,6 @@ async function saveSettings() {
     usb_streams: Number(el('cfgUsbStreams').value) || 4,
     storage_type: el('cfgStorage').value,
     checksum_mode: el('cfgChecksum').value,
-    token: el('cfgToken').value,
   };
   const res = await api('/api/config', payload);
   if (!res.ok) { toast('保存失败: ' + res.error, 'err'); return; }
