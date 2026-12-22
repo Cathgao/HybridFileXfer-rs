@@ -1,4 +1,13 @@
 /target
+/dist
+/android/build
+/android/*.apk
+/android/*.apk.idsig
+*.exe
+*.jks
+*.keystore
+*.p12
+*.base64
 **/*.rs.bk
 *.swp
 *.swo

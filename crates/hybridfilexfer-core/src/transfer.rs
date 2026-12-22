@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Instant;
 
 use crate::protocol::{
-    fast_checksum32, ChecksumMode, DataFrameHeader, FileMetaPayload, FrameType, StorageType,
-    FLAG_HAS_CHECKSUM, FLAG_LAST_CHUNK,
+    chunk_checksum32, fast_checksum32, ChecksumMode, DataFrameHeader, FileMetaPayload, FrameType,
+    StorageType, FLAG_HAS_CHECKSUM, FLAG_LAST_CHUNK,
 };
 use crate::scheduler::{safe_join, walk_sources, FileMetaJob, WorkItem, WorkQueue};
 use crate::stats::TransferStats;
@@ -32,6 +32,16 @@ pub fn run_sender(
     checksum_mode: ChecksumMode,
     stats: Arc<TransferStats>,
 ) -> io::Result<()> {
+    run_sender_cancellable(channels, sources, checksum_mode, stats, None)
+}
+
+pub fn run_sender_cancellable(
+    channels: Vec<DataChannel>,
+    sources: Vec<PathBuf>,
+    checksum_mode: ChecksumMode,
+    stats: Arc<TransferStats>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
     if channels.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no data channels"));
     }
@@ -47,8 +57,9 @@ pub fn run_sender(
         for (idx, mut ch) in channels.into_iter().enumerate() {
             let q = Arc::clone(&queue);
             let st = Arc::clone(&stats);
+            let c = cancel.clone();
             let h = scope.spawn(move || -> io::Result<()> {
-                let res = sender_worker(idx, &mut ch.stream, &q, checksum_mode, &st);
+                let res = sender_worker(idx, &mut ch.stream, &q, checksum_mode, &st, c.as_deref());
                 if res.is_err() {
                     q.abort();
                 }
@@ -74,6 +85,16 @@ pub fn run_sender(
     });
 
     let _ = walker.join();
+    if cancel
+        .as_deref()
+        .map(|f| f.load(Ordering::Relaxed))
+        .unwrap_or(false)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "transfer cancelled",
+        ));
+    }
     if let Some(err_msg) = queue.walk_error() {
         return Err(io::Error::new(io::ErrorKind::Other, err_msg));
     }
@@ -89,6 +110,7 @@ fn sender_worker(
     queue: &WorkQueue,
     checksum_mode: ChecksumMode,
     stats: &TransferStats,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     let mut announced_files: HashSet<u32> = HashSet::new();
     let mut open_file_cache: Option<(u32, Arc<File>)> = None;
@@ -96,6 +118,13 @@ fn sender_worker(
     let mut pack_buf: Vec<u8> = Vec::new();
 
     while let Some(item) = queue.next_work(stats.channels[channel_idx].ema_bps()) {
+        if cancel.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            queue.abort();
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
+        }
         match item {
             WorkItem::DirBatch(dirs) => {
                 pack_buf.clear();
@@ -204,7 +233,7 @@ fn sender_worker(
                         }
                         let slice = &mut reusable_buf[..chunk.len as usize];
                         read_at_all(&file, chunk.offset, slice)?;
-                        let csum = fast_checksum32(slice);
+                        let csum = chunk_checksum32(slice, chunk.meta.file_id, chunk.offset);
                         let hdr = DataFrameHeader::new(
                             FrameType::DataChunk,
                             flags,
@@ -477,6 +506,16 @@ pub fn run_receiver(
     storage_type: StorageType,
     stats: Arc<TransferStats>,
 ) -> io::Result<()> {
+    run_receiver_cancellable(channels, dest_root, storage_type, stats, None)
+}
+
+pub fn run_receiver_cancellable(
+    channels: Vec<DataChannel>,
+    dest_root: PathBuf,
+    storage_type: StorageType,
+    stats: Arc<TransferStats>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
     if channels.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no data channels"));
     }
@@ -502,8 +541,9 @@ pub fn run_receiver(
             let t = Arc::clone(&table);
             let st = Arc::clone(&stats);
             let hw = hdd_writer.clone();
+            let c = cancel.clone();
             handles.push(scope.spawn(move || {
-                recv_worker(idx, &mut ch.stream, &t, hw.as_deref(), &st)
+                recv_worker(idx, &mut ch.stream, &t, hw.as_deref(), &st, c.as_deref())
             }));
         }
         for h in handles {
@@ -529,6 +569,16 @@ pub fn run_receiver(
         }
     });
 
+    if cancel
+        .as_deref()
+        .map(|f| f.load(Ordering::Relaxed))
+        .unwrap_or(false)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "transfer cancelled",
+        ));
+    }
     if let Some(hw) = hdd_writer {
         if let Some(e) = hw.take_error() {
             return Err(e);
@@ -546,11 +596,18 @@ fn recv_worker(
     table: &FileTable,
     hdd_writer: Option<&HddReorderWriter>,
     stats: &TransferStats,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     let mut reusable_buf: Vec<u8> = Vec::new();
     let mut local_file_cache: HashMap<u32, Arc<OpenFileEntry>> = HashMap::new();
 
     loop {
+        if cancel.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
+        }
         let hdr = DataFrameHeader::read_from(stream)?;
         let len = hdr.payload_len as usize;
         if hdr.hdr_ext_len > 0 {
@@ -631,11 +688,14 @@ fn recv_worker(
                         stream.read_exact(&mut chunk_buf)?;
                     }
                     if (hdr.flags & FLAG_HAS_CHECKSUM) != 0
-                        && fast_checksum32(&chunk_buf) != hdr.checksum
+                        && chunk_checksum32(&chunk_buf, hdr.file_id, hdr.offset) != hdr.checksum
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("DATA_CHUNK checksum mismatch for file_id {}", hdr.file_id),
+                            format!(
+                                "DATA_CHUNK checksum mismatch for file_id {} offset {}",
+                                hdr.file_id, hdr.offset
+                            ),
                         ));
                     }
                     hw.push(hdr.file_id, hdr.offset, entry, chunk_buf)?;
@@ -648,11 +708,14 @@ fn recv_worker(
                         stream.read_exact(slice)?;
                     }
                     if (hdr.flags & FLAG_HAS_CHECKSUM) != 0
-                        && fast_checksum32(slice) != hdr.checksum
+                        && chunk_checksum32(slice, hdr.file_id, hdr.offset) != hdr.checksum
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("DATA_CHUNK checksum mismatch for file_id {}", hdr.file_id),
+                            format!(
+                                "DATA_CHUNK checksum mismatch for file_id {} offset {}",
+                                hdr.file_id, hdr.offset
+                            ),
                         ));
                     }
                     write_at_all(&entry.file, hdr.offset, slice)?;
@@ -732,4 +795,119 @@ fn decode_small_pack(buf: &[u8], table: &FileTable) -> io::Result<(u64, u64)> {
         total_bytes += size as u64;
     }
     Ok((count as u64, total_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn loopback_transfer_verifies_chunk_checksums_and_catches_corruption() {
+        let base = std::env::temp_dir().join(format!("hfx2-csum-test-{}", std::process::id()));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let big = src_dir.join("big.bin");
+        let payload: Vec<u8> = (0usize..(2 * 1024 * 1024 + 137))
+            .map(|i| (i.wrapping_mul(73) ^ 0x5A) as u8)
+            .collect();
+        fs::write(&big, &payload).unwrap();
+        let small = src_dir.join("small.txt");
+        fs::write(&small, b"hello chunk checksum!").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = TcpStream::connect(addr).unwrap();
+        let (s, _) = listener.accept().unwrap();
+
+        let tx_stats = Arc::new(TransferStats::new(vec!["tx0".into()]));
+        let rx_stats = Arc::new(TransferStats::new(vec!["rx0".into()]));
+        let rx_dst = dst_dir.clone();
+        let rx_stats_c = Arc::clone(&rx_stats);
+        let rx = thread::spawn(move || {
+            run_receiver(
+                vec![DataChannel {
+                    label: "rx0".into(),
+                    stream: s,
+                }],
+                rx_dst,
+                StorageType::Ssd,
+                rx_stats_c,
+            )
+        });
+        run_sender(
+            vec![DataChannel {
+                label: "tx0".into(),
+                stream: c,
+            }],
+            vec![big, small],
+            ChecksumMode::Fast32,
+            tx_stats,
+        )
+        .unwrap();
+        rx.join().unwrap().unwrap();
+        assert_eq!(fs::read(dst_dir.join("big.bin")).unwrap(), payload);
+        assert_eq!(
+            fs::read(dst_dir.join("small.txt")).unwrap(),
+            b"hello chunk checksum!"
+        );
+
+        // Now send a single DATA_CHUNK with a flipped byte and verify receiver rejects it
+        // BEFORE writing corrupted data to disk.
+        let (mut c2, s2) = {
+            let c2 = TcpStream::connect(addr).unwrap();
+            let (s2, _) = listener.accept().unwrap();
+            (c2, s2)
+        };
+        let rx_stats2 = Arc::new(TransferStats::new(vec!["rx0".into()]));
+        let rx_dst2 = base.join("dst_bad");
+        let rx2 = thread::spawn(move || {
+            run_receiver(
+                vec![DataChannel {
+                    label: "rx0".into(),
+                    stream: s2,
+                }],
+                rx_dst2,
+                StorageType::Ssd,
+                rx_stats2,
+            )
+        });
+        let mp = FileMetaPayload {
+            size: 16,
+            mtime_ms: 0,
+            mode: 0o644,
+            rel_path: "corrupt.bin".into(),
+        }
+        .encode()
+        .unwrap();
+        let mhdr = DataFrameHeader::new(FrameType::FileMeta, 0, 1, 0, mp.len() as u32, 0);
+        c2.write_all(&mhdr.encode()).unwrap();
+        c2.write_all(&mp).unwrap();
+
+        let good_data = b"0123456789abcdef";
+        let good_csum = chunk_checksum32(good_data, 1, 0);
+        let mut bad_data = *good_data;
+        bad_data[5] ^= 0x80;
+        let dhdr = DataFrameHeader::new(
+            FrameType::DataChunk,
+            FLAG_LAST_CHUNK | FLAG_HAS_CHECKSUM,
+            1,
+            0,
+            bad_data.len() as u32,
+            good_csum,
+        );
+        c2.write_all(&dhdr.encode()).unwrap();
+        c2.write_all(&bad_data).unwrap();
+        drop(c2);
+
+        let err = rx2.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("checksum mismatch"));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

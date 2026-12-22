@@ -1,0 +1,1032 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>HybridFileXfer-rs · HFX2 多轨快传</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #11182c;
+    --panel-2: #172039;
+    --border: #253152;
+    --text: #e6ecf8;
+    --muted: #8b9bb9;
+    --accent: #38bdf8;
+    --accent-2: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --hover: #1c2745;
+    --selected: #1b365d;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  button, input, select {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  button {
+    cursor: pointer;
+    padding: 6px 11px;
+    transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: var(--hover); border-color: #364978; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: #0284c7; border-color: #0ea5e9; color: #fff; font-weight: 500; }
+  .btn-primary:hover:not(:disabled) { background: #0369a1; }
+  .btn-success { background: #15803d; border-color: #22c55e; color: #fff; font-weight: 500; }
+  .btn-success:hover:not(:disabled) { background: #166534; }
+  .btn-danger { background: #b91c1c; border-color: #ef4444; color: #fff; }
+  .btn-danger:hover:not(:disabled) { background: #991b1b; }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: 0.2px;
+    margin-right: 8px;
+  }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.15);
+    color: var(--accent);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .conn-group { display: flex; align-items: center; gap: 6px; flex: 1; max-width: 520px; }
+  .conn-group input { flex: 1; padding: 6px 10px; font-family: var(--mono); font-size: 12px; }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    margin-left: auto;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .status-pill.ok { color: #86efac; border-color: rgba(34,197,94,0.4); }
+  .status-pill.ok .dot { background: var(--accent-2); box-shadow: 0 0 8px rgba(34,197,94,0.7); }
+  .status-pill.err { color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+  .status-pill.err .dot { background: var(--danger); }
+
+  /* Dual Pane */
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    padding: 10px 14px;
+    min-height: 0;
+  }
+  .pane {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    transition: opacity 0.2s, filter 0.2s;
+  }
+  .pane.disabled {
+    opacity: 0.45;
+    filter: grayscale(0.5);
+    pointer-events: none;
+    user-select: none;
+  }
+  .pane-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255,255,255,0.015);
+  }
+  .pane-title { font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .pane-bar {
+    display: flex;
+    gap: 6px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .pane-bar input { flex: 1; padding: 5px 8px; font-family: var(--mono); font-size: 12px; min-width: 0; }
+  .pane-bar select { padding: 5px 6px; font-family: var(--mono); font-size: 12px; max-width: 110px; }
+  .file-list {
+    flex: 1;
+    overflow: auto;
+    min-height: 0;
+  }
+  table { width: 100%; border-collapse: collapse; }
+  thead th {
+    position: sticky;
+    top: 0;
+    background: var(--panel-2);
+    color: var(--muted);
+    font-weight: 500;
+    font-size: 12px;
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    z-index: 1;
+  }
+  tbody tr { border-bottom: 1px solid rgba(37,49,82,0.45); cursor: pointer; user-select: none; }
+  tbody tr:hover { background: var(--hover); }
+  tbody tr.selected { background: var(--selected); }
+  tbody td { padding: 6px 10px; font-size: 12.5px; }
+  td.col-chk { width: 32px; text-align: center; }
+  td.col-size { width: 100px; text-align: right; font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+  td.col-name { word-break: break-all; }
+  .icon-dir { color: #fbbf24; margin-right: 5px; }
+  .icon-file { color: #94a3b8; margin-right: 5px; }
+  .empty-hint { padding: 28px 16px; text-align: center; color: var(--muted); }
+  .pane-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 10px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* Bottom Dashboard */
+  .dock {
+    height: 230px;
+    flex-shrink: 0;
+    margin: 0 14px 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .dock-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255,255,255,0.015);
+  }
+  .tab {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    padding: 4px 10px;
+    border-radius: 6px;
+  }
+  .tab.active {
+    background: var(--panel-2);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .dock-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 300px 1fr;
+    gap: 12px;
+    padding: 10px 12px;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .dock-body.history {
+    display: block;
+    overflow: auto;
+    padding: 0;
+  }
+  .metrics {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-width: 0;
+  }
+  .speed-big {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--accent);
+    line-height: 1.1;
+  }
+  .meta-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 10px;
+    font-size: 12px;
+  }
+  .meta-grid span { color: var(--muted); display: block; font-size: 11px; }
+  .meta-grid b { font-family: var(--mono); font-weight: 600; }
+  .chart-wrap {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  canvas#speedChart {
+    width: 100%;
+    height: 115px;
+    background: #0d1426;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .ch-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+    overflow: auto;
+    max-height: 46px;
+  }
+  .ch-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .ch-dot { width: 7px; height: 7px; border-radius: 50%; }
+
+  /* State badges */
+  .st-completed { color: #86efac; }
+  .st-failed, .st-cancelled { color: #fca5a5; }
+  .st-transferring, .st-connecting { color: #7dd3fc; }
+  .st-queued { color: #fde68a; }
+
+  /* Modal */
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.72);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: min(560px, 94vw);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+  }
+  .modal h3 { margin: 0 0 12px; font-size: 15px; }
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px 12px;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field.full { grid-column: 1 / -1; }
+  .field label { color: var(--muted); font-size: 12px; }
+  .field input, .field select { padding: 6px 8px; font-size: 12.5px; }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    top: 62px;
+    right: 16px;
+    padding: 9px 14px;
+    border-radius: 8px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+    z-index: 100;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+    max-width: 380px;
+  }
+  .toast.show { opacity: 1; }
+  .toast.err { border-color: rgba(239,68,68,0.6); color: #fecaca; }
+  .toast.ok { border-color: rgba(34,197,94,0.6); color: #bbf7d0; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    HybridFileXfer-rs <span class="badge">HFX2</span>
+  </div>
+  <button class="btn-primary" id="btnConnect" onclick="connectServer()">连接 / 拉起手机</button>
+  <button id="btnSettings" onclick="openSettings()">⚙ 通道与校验设置</button>
+  <button id="btnExit" class="btn-danger" onclick="exitApp()">退出</button>
+  <div class="status-pill" id="connPill"><span class="dot"></span><span id="connText">未连接</span></div>
+</header>
+
+<main>
+  <!-- Local Pane -->
+  <section class="pane">
+    <div class="pane-head">
+      <div class="pane-title">💻 本地文件</div>
+      <div style="display:flex;gap:6px">
+        <button class="btn-primary" id="btnPush" onclick="startTransfer('push')">推送所选 →</button>
+      </div>
+    </div>
+    <div class="pane-bar">
+      <select id="localRoots" onchange="loadLocal(this.value)"></select>
+      <input id="localPath" onkeydown="if(event.key==='Enter')loadLocal(this.value)" />
+      <button onclick="localUp()">上级</button>
+      <button onclick="loadLocal(el('localPath').value)">刷新</button>
+      <button onclick="newFolder('local')">新建</button>
+      <button onclick="deleteSelected('local')">删除</button>
+    </div>
+    <div class="file-list">
+      <table>
+        <thead><tr><th style="width:32px;text-align:center"><input type="checkbox" onclick="toggleAll('local', this.checked)" /></th><th>名称</th><th style="width:100px;text-align:right">大小</th></tr></thead>
+        <tbody id="localBody"></tbody>
+      </table>
+    </div>
+    <div class="pane-foot">
+      <span id="localInfo">0 项</span>
+      <span id="localSelInfo">未选择</span>
+    </div>
+  </section>
+
+  <!-- Remote Pane -->
+  <section class="pane disabled" id="remotePane">
+    <div class="pane-head">
+      <div class="pane-title">📱 远端设备</div>
+      <div style="display:flex;gap:6px">
+        <button class="btn-success" id="btnPull" onclick="startTransfer('pull')">← 拉取所选</button>
+      </div>
+    </div>
+    <div class="pane-bar">
+      <input id="remotePath" value="/sdcard" placeholder="/sdcard" onkeydown="if(event.key==='Enter')loadRemote(this.value)" />
+      <button onclick="remoteUp()">上级</button>
+      <button onclick="loadRemote(el('remotePath').value)">刷新</button>
+      <button onclick="newFolder('remote')">新建</button>
+      <button onclick="deleteSelected('remote')">删除</button>
+    </div>
+    <div class="file-list">
+      <table>
+        <thead><tr><th style="width:32px;text-align:center"><input type="checkbox" onclick="toggleAll('remote', this.checked)" /></th><th>名称</th><th style="width:100px;text-align:right">大小</th></tr></thead>
+        <tbody id="remoteBody"></tbody>
+      </table>
+    </div>
+    <div class="pane-foot">
+      <span id="remoteInfo">未连接</span>
+      <span id="remoteSelInfo">未选择</span>
+    </div>
+  </section>
+</main>
+
+<section class="dock">
+  <div class="dock-tabs">
+    <button class="tab active" id="tabLive" onclick="switchTab('live')">实时监控</button>
+    <button class="tab" id="tabHist" onclick="switchTab('hist')">传输历史 (<span id="histCount">0</span>)</button>
+    <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+      <span id="modeSummary" style="color:var(--muted);font-family:var(--mono);font-size:11.5px"></span>
+      <button class="btn-danger" id="btnCancel" style="display:none" onclick="cancelActive()">取消传输</button>
+      <button id="btnClearHist" style="display:none" onclick="clearHistory()">清空记录</button>
+    </div>
+  </div>
+  <div class="dock-body" id="livePanel">
+    <div class="metrics">
+      <div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:2px" id="jobTitle">空闲 · 选择文件开始多轨传输</div>
+        <div class="speed-big" id="liveSpeed">0 B/s</div>
+      </div>
+      <div class="meta-grid">
+        <div><span>已传输</span><b id="liveBytes">0 B</b></div>
+        <div><span>耗时</span><b id="liveElapsed">0.00 s</b></div>
+        <div><span>文件 / 目录</span><b id="liveFiles">0 / 0</b></div>
+        <div><span>状态</span><b id="liveState">待命</b></div>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="speedChart" width="900" height="120"></canvas>
+      <div class="ch-list" id="chList"></div>
+    </div>
+  </div>
+  <div class="dock-body history" id="histPanel" style="display:none">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:56px">方向</th>
+          <th>文件 / 来源</th>
+          <th style="width:160px">目标路径</th>
+          <th style="width:92px">模式</th>
+          <th style="width:95px;text-align:right">大小</th>
+          <th style="width:105px;text-align:right">均速</th>
+          <th style="width:72px;text-align:right">耗时</th>
+          <th style="width:96px">状态</th>
+        </tr>
+      </thead>
+      <tbody id="histBody"></tbody>
+    </table>
+  </div>
+</section>
+
+<!-- Settings Modal -->
+<div class="modal-bg" id="settingsModal" onclick="if(event.target===this)closeSettings()">
+  <div class="modal">
+    <h3>通道与校验设置</h3>
+    <div class="form-grid">
+      <div class="field">
+        <label>USB 传输内核</label>
+        <input value="自研 WinUSB 直连 adbd（免 Root）" disabled />
+      </div>
+      <div class="field">
+        <label>服务端端口</label>
+        <input id="cfgPort" type="number" min="1" max="65535" />
+      </div>
+      <div class="field full">
+        <label>WiFi 加速通道覆盖 (留空则自动从手机发现 WiFi IP 双轨并发)</label>
+        <input id="cfgChannels" placeholder="留空自动发现，如: 192.168.31.53:5741" />
+      </div>
+      <div class="field">
+        <label>WiFi 并发 TCP 流 (--streams)</label>
+        <input id="cfgStreams" type="number" min="1" max="16" />
+      </div>
+      <div class="field">
+        <label>WinUSB 虚拟流数 (--usb-streams)</label>
+        <input id="cfgUsbStreams" type="number" min="1" max="16" />
+      </div>
+      <div class="field">
+        <label>接收端存储类型</label>
+        <select id="cfgStorage">
+          <option value="ssd">SSD / NVMe / UFS (并行直写)</option>
+          <option value="hdd">HDD 机械盘 (顺序合并写)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>校验策略</label>
+        <select id="cfgChecksum">
+          <option value="fast32">fast32 (推荐 · 边传边分片校验)</option>
+          <option value="none">none (极速零拷贝 sendfile)</option>
+        </select>
+      </div>
+      <div class="field full">
+        <label>配对 Token (可选)</label>
+        <input id="cfgToken" placeholder="留空免密" />
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeSettings()">取消</button>
+      <button class="btn-primary" onclick="saveSettings()">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const el = id => document.getElementById(id);
+const CH_COLORS = ['#38bdf8', '#22c55e', '#f59e0b', '#a855f7', '#fb7185', '#2dd4bf', '#60a5fa', '#facc15'];
+
+let state = {
+  config: {},
+  jobs: [],
+  local: { path: '', parent: null, entries: [], selected: new Set() },
+  remote: { path: '', entries: [], selected: new Set(), connected: false },
+  tab: 'live',
+  pollTimer: null,
+};
+
+function fmtBytes(b) {
+  b = Number(b || 0);
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(2) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+function fmtSpeed(bps) { return fmtBytes(bps) + '/s'; }
+
+let toastTimer = null;
+function toast(msg, kind='') {
+  const t = el('toast');
+  t.textContent = msg;
+  t.className = 'toast show ' + kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.className = 'toast', 3200);
+}
+
+async function api(url, body=null) {
+  const opts = body !== null
+    ? { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) }
+    : { method: 'GET' };
+  const r = await fetch(url, opts);
+  return await r.json();
+}
+
+function joinPath(base, name) {
+  if (!base) return name;
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+  return base.endsWith(sep) ? base + name : base + sep + name;
+}
+function parentPath(p) {
+  if (!p) return '';
+  if (/^[A-Za-z]:\\?$/.test(p)) return p;
+  const cleaned = p.replace(/[\\/]+$/, '');
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (idx < 0) return p;
+  if (idx === 0) return '/';
+  const out = cleaned.slice(0, idx);
+  return /^[A-Za-z]:$/.test(out) ? out + '\\' : out;
+}
+
+function updateModeSummary() {
+  const c = state.config;
+  el('modeSummary').textContent = `WinUSB 直连 · ${c.storage_type||'ssd'} · checksum:${c.checksum_mode||'fast32'} · USB:${c.usb_streams||4}流 / WiFi:${c.streams||2}流`;
+}
+
+async function loadRoots() {
+  const res = await api('/api/local/roots');
+  if (!res.ok) return;
+  const sel = el('localRoots');
+  sel.innerHTML = '';
+  for (const r of res.roots) {
+    const o = document.createElement('option');
+    o.value = r; o.textContent = r;
+    sel.appendChild(o);
+  }
+}
+
+async function loadLocal(path) {
+  const res = await api('/api/local/ls', { path: path || '' });
+  if (!res.ok) { toast('本地目录读取失败: ' + res.error, 'err'); return; }
+  state.local.path = res.path;
+  state.local.parent = res.parent;
+  state.local.entries = res.entries || [];
+  state.local.selected.clear();
+  el('localPath').value = res.path;
+  renderTable('local');
+}
+
+function setRemoteConnected(ok) {
+  state.remote.connected = ok;
+  const rp = el('remotePane');
+  if (rp) rp.classList.toggle('disabled', !ok);
+  const btnPush = el('btnPush');
+  if (btnPush) btnPush.disabled = !ok;
+  const btnPull = el('btnPull');
+  if (btnPull) btnPull.disabled = !ok;
+}
+
+async function loadRemote(path) {
+  const res = await api('/api/remote/ls', { path: path || '/sdcard' });
+  if (!res.ok) {
+    setRemoteConnected(false);
+    el('remoteInfo').textContent = '未连接';
+    toast('远端目录读取失败: ' + res.error, 'err');
+    return;
+  }
+  setRemoteConnected(true);
+  state.remote.path = res.path;
+  state.remote.entries = res.entries || [];
+  state.remote.selected.clear();
+  el('remotePath').value = res.path;
+  renderTable('remote');
+}
+
+function renderTable(side) {
+  const data = state[side];
+  const body = el(side + 'Body');
+  body.innerHTML = '';
+  if (!data.entries.length) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td colspan="3" class="empty-hint">${side==='remote' && !data.connected ? '请先点击顶部“连接”' : '空目录'}</td>`;
+    body.appendChild(tr);
+  } else {
+    for (const e of data.entries) {
+      const tr = document.createElement('tr');
+      const full = joinPath(data.path, e.name);
+      if (data.selected.has(full)) tr.classList.add('selected');
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = data.selected.has(full);
+      chk.onclick = ev => {
+        ev.stopPropagation();
+        if (chk.checked) data.selected.add(full); else data.selected.delete(full);
+        tr.classList.toggle('selected', chk.checked);
+        updateSelInfo(side);
+      };
+      const tdChk = document.createElement('td'); tdChk.className = 'col-chk'; tdChk.appendChild(chk);
+      const tdName = document.createElement('td'); tdName.className = 'col-name';
+      tdName.innerHTML = `<span class="${e.is_dir?'icon-dir':'icon-file'}">${e.is_dir?'📁':'📄'}</span>`;
+      tdName.appendChild(document.createTextNode(e.name));
+      const tdSize = document.createElement('td'); tdSize.className = 'col-size';
+      tdSize.textContent = e.is_dir ? '—' : fmtBytes(e.size);
+      tr.append(tdChk, tdName, tdSize);
+      tr.onclick = () => {
+        const next = !data.selected.has(full);
+        if (next) data.selected.add(full); else data.selected.delete(full);
+        chk.checked = next;
+        tr.classList.toggle('selected', next);
+        updateSelInfo(side);
+      };
+      tr.ondblclick = () => {
+        if (!e.is_dir) return;
+        if (side === 'local') loadLocal(full); else loadRemote(full);
+      };
+      body.appendChild(tr);
+    }
+  }
+  el(side + 'Info').textContent = `${data.entries.length} 项`;
+  updateSelInfo(side);
+}
+
+function toggleAll(side, checked) {
+  const data = state[side];
+  data.selected.clear();
+  if (checked) {
+    for (const e of data.entries) data.selected.add(joinPath(data.path, e.name));
+  }
+  renderTable(side);
+}
+
+function updateSelInfo(side) {
+  const n = state[side].selected.size;
+  el(side + 'SelInfo').textContent = n ? `已选 ${n} 项` : '未选择';
+}
+
+function localUp() { if (state.local.parent) loadLocal(state.local.parent); }
+function remoteUp() { if (state.remote.path) loadRemote(parentPath(state.remote.path)); }
+
+async function newFolder(side) {
+  const base = state[side].path;
+  if (!base) { toast('请先打开目录', 'err'); return; }
+  const name = prompt('新建文件夹名称：');
+  if (!name || !name.trim()) return;
+  const target = joinPath(base, name.trim());
+  const res = await api(`/api/${side}/mkdir`, { path: target });
+  if (!res.ok) { toast('创建失败: ' + res.error, 'err'); return; }
+  toast('已创建: ' + name.trim(), 'ok');
+  if (side === 'local') loadLocal(base); else loadRemote(base);
+}
+
+async function deleteSelected(side) {
+  const items = Array.from(state[side].selected);
+  if (!items.length) { toast('请先勾选要删除的项目', 'err'); return; }
+  if (!confirm(`确定删除选中的 ${items.length} 个项目？此操作不可撤销。`)) return;
+  for (const p of items) {
+    const res = await api(`/api/${side}/delete`, { path: p });
+    if (!res.ok) { toast('删除失败: ' + res.error, 'err'); break; }
+  }
+  if (side === 'local') loadLocal(state.local.path); else loadRemote(state.remote.path);
+}
+
+async function connectServer() {
+  const res = await api('/api/connect', {});
+  const pill = el('connPill');
+  if (!res.ok) {
+    setRemoteConnected(false);
+    pill.className = 'status-pill err';
+    el('connText').textContent = '连接失败';
+    toast('连接失败: ' + res.error, 'err');
+    return;
+  }
+  const s = res.server;
+  const wifiIf = (s.ifaces || []).find(i => i.ip && i.ip !== '127.0.0.1' && !i.ip.startsWith('::'));
+  pill.className = 'status-pill ok';
+  el('connText').textContent = wifiIf
+    ? `USB + WiFi (${wifiIf.ip}) · ${s.rtt_ms}ms`
+    : `USB 直连 · ${s.rtt_ms}ms`;
+  setRemoteConnected(true);
+  state.remote.path = '/sdcard';
+  el('remotePath').value = '/sdcard';
+  await loadRemote('/sdcard');
+  toast(wifiIf ? `已连接 · 自动启用 WiFi 加速 (${wifiIf.ip}:${wifiIf.port})` : '已连接并刷新 /sdcard', 'ok');
+}
+
+async function doAdbForward() {
+  const res = await api('/api/adb/forward', {});
+  if (!res.ok) { toast(res.error, 'err'); return; }
+  el('ctrlAddr').value = res.ctrl_addr;
+  toast('ADB 转发成功: ' + res.ctrl_addr, 'ok');
+  await connectServer();
+}
+
+async function startTransfer(dir) {
+  const sources = dir === 'push' ? Array.from(state.local.selected) : Array.from(state.remote.selected);
+  const dest = dir === 'push' ? state.remote.path : state.local.path;
+  if (!sources.length) { toast(`请先在${dir==='push'?'左侧本地':'右侧远端'}勾选要传输的文件或目录`, 'err'); return; }
+  if (!dest) { toast('目标目录不能为空', 'err'); return; }
+  const res = await api('/api/transfer/start', { direction: dir, sources, dest });
+  if (!res.ok) { toast('无法开始传输: ' + res.error, 'err'); return; }
+  toast(`${dir==='push'?'推送':'拉取'}任务已启动 (#${res.job_id})`, 'ok');
+  switchTab('live');
+  pollState();
+}
+
+async function cancelActive() {
+  await api('/api/transfer/cancel', {});
+  toast('已发送取消指令');
+}
+
+async function clearHistory() {
+  await api('/api/transfer/clear', {});
+  pollState();
+}
+
+function openSettings() {
+  const c = state.config;
+  el('cfgPort').value = c.daemon_port || 5741;
+  el('cfgChannels').value = c.channels || '';
+  el('cfgStreams').value = c.streams || 2;
+  el('cfgUsbStreams').value = c.usb_streams || 4;
+  el('cfgStorage').value = c.storage_type || 'ssd';
+  el('cfgChecksum').value = c.checksum_mode || 'fast32';
+  el('cfgToken').value = c.token || '';
+  el('settingsModal').classList.add('open');
+}
+function closeSettings() { el('settingsModal').classList.remove('open'); }
+
+async function saveSettings() {
+  const payload = {
+    daemon_port: Number(el('cfgPort').value) || 5741,
+    channels: el('cfgChannels').value.trim(),
+    streams: Number(el('cfgStreams').value) || 2,
+    usb_streams: Number(el('cfgUsbStreams').value) || 4,
+    storage_type: el('cfgStorage').value,
+    checksum_mode: el('cfgChecksum').value,
+    token: el('cfgToken').value,
+  };
+  const res = await api('/api/config', payload);
+  if (!res.ok) { toast('保存失败: ' + res.error, 'err'); return; }
+  state.config = res.config;
+  updateModeSummary();
+  closeSettings();
+  toast('设置已保存', 'ok');
+}
+
+async function scanAdb() {
+  const res = await api('/api/adb/devices', {});
+  if (res.ok && res.devices.length) {
+    el('cfgAdbDev').value = res.devices[0];
+    toast('发现设备: ' + res.devices.join(', '), 'ok');
+  } else {
+    toast('未检测到在线 ADB 设备', 'err');
+  }
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  el('tabLive').classList.toggle('active', tab === 'live');
+  el('tabHist').classList.toggle('active', tab === 'hist');
+  el('livePanel').style.display = tab === 'live' ? 'grid' : 'none';
+  el('histPanel').style.display = tab === 'hist' ? 'block' : 'none';
+  el('btnClearHist').style.display = tab === 'hist' ? 'inline-block' : 'none';
+}
+
+function stateLabel(s) {
+  return { queued:'排队中', connecting:'连接中', transferring:'传输中', completed:'已完成', failed:'失败', cancelled:'已取消' }[s] || s;
+}
+
+function renderChart(job) {
+  const canvas = el('speedChart');
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  const WINDOW_MS = 60000;
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle horizontal & vertical Task-Manager-style grid (15s vertical intervals)
+  ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    const y = (h / 4) * i;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+  for (let i = 1; i < 4; i++) {
+    const x = (w / 4) * i;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+  }
+
+  const raw = job && job.speed_history ? job.speed_history : [];
+  if (!raw.length) {
+    ctx.fillStyle = 'rgba(139,155,185,0.5)';
+    ctx.font = '13px system-ui';
+    ctx.fillText('暂无实时吞吐数据', 16, h / 2 + 4);
+    return;
+  }
+
+  // Rolling 60-second window anchored to the right edge (like Windows Task Manager).
+  const endT = Math.max(raw[raw.length - 1].t, job.elapsed_ms || 0);
+  const startT = endT - WINDOW_MS;
+  const samples = raw.filter(s => s.t >= startT);
+  if (!samples.length) return;
+
+  let maxBps = 1024 * 1024;
+  for (const s of samples) {
+    if (s.bps > maxBps) maxBps = s.bps;
+    for (const [, cb] of s.ch) if (cb > maxBps) maxBps = cb;
+  }
+  maxBps *= 1.15;
+
+  const padL = 4, padR = 4, padT = 10, padB = 18;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const xOf = t => padL + ((t - startT) / WINDOW_MS) * plotW;
+  const yOf = bps => padT + plotH - (bps / maxBps) * plotH;
+
+  // Per-channel lines
+  const chCount = samples[samples.length - 1].ch.length;
+  for (let c = 0; c < chCount; c++) {
+    ctx.strokeStyle = CH_COLORS[c % CH_COLORS.length];
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    samples.forEach((s, i) => {
+      const val = (s.ch[c] && s.ch[c][1]) || 0;
+      const x = xOf(s.t), y = yOf(val);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  // Total throughput area fill
+  ctx.globalAlpha = 0.16;
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath();
+  ctx.moveTo(xOf(samples[0].t), padT + plotH);
+  samples.forEach(s => ctx.lineTo(xOf(s.t), yOf(s.bps)));
+  ctx.lineTo(xOf(samples[samples.length - 1].t), padT + plotH);
+  ctx.closePath();
+  ctx.fill();
+
+  // Total throughput line
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  samples.forEach((s, i) => {
+    const x = xOf(s.t), y = yOf(s.bps);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(230,236,248,0.65)';
+  ctx.font = '11px ui-monospace, monospace';
+  ctx.fillText('峰值 ' + fmtSpeed(maxBps / 1.15), 8, 14);
+  ctx.fillStyle = 'rgba(139,155,185,0.7)';
+  ctx.fillText('60 秒', 8, h - 4);
+  ctx.fillText('0', w - 14, h - 4);
+}
+
+function renderJobs() {
+  const jobs = state.jobs || [];
+  el('histCount').textContent = jobs.length;
+  const active = jobs.find(j => j.state === 'connecting' || j.state === 'transferring');
+  const queued = jobs.find(j => j.state === 'queued');
+  const latest = active || queued || jobs[0];
+
+  el('btnCancel').style.display = (active || queued) ? 'inline-block' : 'none';
+  if (latest) {
+    const dirTxt = latest.direction === 'push' ? '推送 →' : '← 拉取';
+    const srcLabel = formatSources(latest.sources);
+    el('jobTitle').textContent = `#${latest.id} ${dirTxt} ${srcLabel} → ${latest.dest}` + (latest.error ? ` · 错误: ${latest.error}` : '');
+    el('jobTitle').style.color = latest.error ? '#fca5a5' : '';
+    const liveBps = active ? (latest.instant_bps || latest.avg_bps) : latest.avg_bps;
+    el('liveSpeed').textContent = fmtSpeed(liveBps);
+    el('liveBytes').textContent = fmtBytes(latest.total_bytes);
+    el('liveElapsed').textContent = (latest.elapsed_ms / 1000).toFixed(2) + ' s';
+    el('liveFiles').textContent = `${latest.total_files} / ${latest.total_dirs}`;
+    el('liveState').textContent = stateLabel(latest.state);
+    el('liveState').className = 'st-' + latest.state;
+
+    const chList = el('chList');
+    chList.innerHTML = '';
+    latest.channels.forEach((c, i) => {
+      const chip = document.createElement('div');
+      chip.className = 'ch-chip';
+      chip.innerHTML = `<span class="ch-dot" style="background:${CH_COLORS[i%CH_COLORS.length]}"></span>${c.label}: <b>${fmtSpeed(c.ema_bps)}</b> (${fmtBytes(c.bytes)})`;
+      chList.appendChild(chip);
+    });
+  }
+  renderChart(latest);
+
+  const hb = el('histBody');
+  hb.innerHTML = '';
+  for (const j of jobs) {
+    const tr = document.createElement('tr');
+    const errAttr = j.error ? ` title="${j.error.replace(/"/g,'&quot;')}"` : '';
+    const srcLabel = formatSources(j.sources);
+    const srcFull = (j.sources || []).join('\n').replace(/"/g, '&quot;');
+    tr.innerHTML = `
+      <td>${j.direction==='push'?'推送':'拉取'}</td>
+      <td class="col-name" title="${srcFull}">${srcLabel}</td>
+      <td class="col-name" style="color:var(--muted)">${j.dest}</td>
+      <td style="font-family:var(--mono);font-size:11.5px;color:var(--muted)">${j.usb_mode}/${j.checksum_mode}</td>
+      <td class="col-size">${fmtBytes(j.total_bytes)}</td>
+      <td class="col-size">${fmtSpeed(j.avg_bps)}</td>
+      <td class="col-size">${(j.elapsed_ms/1000).toFixed(2)}s</td>
+      <td class="st-${j.state}"${errAttr}>${stateLabel(j.state)}${j.error?' ⚠':''}</td>`;
+    hb.appendChild(tr);
+  }
+  return Boolean(active || queued);
+}
+
+function baseName(p) {
+  if (!p) return '';
+  const parts = String(p).replace(/[\\/]+$/, '').split(/[\\/]/);
+  return parts[parts.length - 1] || p;
+}
+function formatSources(sources) {
+  if (!sources || !sources.length) return '—';
+  const first = baseName(sources[0]);
+  return sources.length === 1 ? first : `${first} 等 ${sources.length} 项`;
+}
+
+let lastActive = false;
+async function pollState() {
+  clearTimeout(state.pollTimer);
+  try {
+    const res = await api('/api/state');
+    state.config = res.config || state.config;
+    state.jobs = res.jobs || [];
+    updateModeSummary();
+    const isActive = renderJobs();
+    if (lastActive && !isActive) {
+      // Refresh both panes after a brief settle so WinUSB finishes releasing its handle.
+      if (state.local.path) loadLocal(state.local.path);
+      if (state.remote.connected && state.remote.path) {
+        setTimeout(() => {
+          if (state.remote.connected && state.remote.path) loadRemote(state.remote.path);
+        }, 500);
+      }
+    }
+    lastActive = isActive;
+    state.pollTimer = setTimeout(pollState, isActive ? 350 : 1500);
+  } catch {
+    state.pollTimer = setTimeout(pollState, 2000);
+  }
+}
+
+async function init() {
+  await loadRoots();
+  const res = await api('/api/state');
+  state.config = res.config || {};
+  state.jobs = res.jobs || [];
+  const remDir = state.config.last_remote_dir || '/sdcard';
+  state.remote.path = remDir;
+  el('remotePath').value = remDir;
+  setRemoteConnected(false);
+  updateModeSummary();
+  renderJobs();
+  await loadLocal(state.config.last_local_dir || '');
+  pollState();
+  // Auto-launch Android app & connect over direct WinUSB on startup.
+  connectServer();
+}
+
+async function exitApp() {
+  clearTimeout(state.pollTimer);
+  try {
+    await api('/api/shutdown', { immediate: true });
+  } catch {}
+  document.body.innerHTML = '<div style="margin:auto;text-align:center;color:#94a3b8;font-size:15px">HybridFileXfer-rs 已安全退出，可以关闭此标签页。</div>';
+  setTimeout(() => { try { window.close(); } catch {} }, 150);
+}
+
+window.addEventListener('pagehide', () => {
+  try {
+    navigator.sendBeacon('/api/shutdown', new Blob(['{"immediate":false}'], { type: 'application/json' }));
+  } catch {}
+});
+
+init();
+</script>
+</body>
+</html>

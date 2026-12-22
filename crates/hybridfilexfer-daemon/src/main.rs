@@ -27,6 +27,23 @@ type SessionMap = Arc<Mutex<HashMap<u64, Arc<Mutex<Option<Vec<DataChannel>>>>>>>
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Discovers the device's primary non-loopback LAN/WiFi IPv4 without sending any packet.
+fn detect_lan_ipv4() -> Option<std::net::IpAddr> {
+    for probe in ["192.168.31.1:53", "192.168.1.1:53", "10.0.0.1:53", "8.8.8.8:53"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip();
+                    if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn next_session_id() -> u64 {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,18 +189,28 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<DaemonConfig>, sessions: SessionM
     };
 
     let mut ifaces = Vec::new();
-    if let Some(ip) = local_ip {
-        let link_type = if ip.is_loopback() {
-            LinkType::Loopback
-        } else {
-            LinkType::Unknown
-        };
+    if let Some(ip) = detect_lan_ipv4() {
         ifaces.push(NetIfaceInfo {
-            name: "ctrl".into(),
+            name: "wifi".into(),
             ip,
-            link_type,
+            link_type: LinkType::Wifi,
             port,
         });
+    }
+    if let Some(ip) = local_ip {
+        if !ifaces.iter().any(|i| i.ip == ip) {
+            let link_type = if ip.is_loopback() {
+                LinkType::Loopback
+            } else {
+                LinkType::Unknown
+            };
+            ifaces.push(NetIfaceInfo {
+                name: "ctrl".into(),
+                ip,
+                link_type,
+                port,
+            });
+        }
     }
 
     let slot = Arc::new(Mutex::new(Some(Vec::new())));

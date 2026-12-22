@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,12 +21,16 @@ use hybridfilexfer_core::stats::{format_bytes, format_speed, TransferStats};
 use hybridfilexfer_core::sys_io::{tune_ctrl_socket, tune_data_socket, DEFAULT_SOCKET_BUF_BYTES};
 use hybridfilexfer_core::transfer::{run_receiver, run_sender, DataChannel};
 
+mod app;
+mod json;
+mod web_gui;
 mod winusb_adb;
 
 fn print_usage() {
     println!(
-        "hybridfilexfer-pc (HybridFileXfer-rs CLI)\n\
+        "hybridfilexfer-pc (HybridFileXfer-rs CLI & GUI)\n\
          Usage:\n\
+         \thybridfilexfer-pc gui  [--listen 127.0.0.1:5742] [--no-open]\n\
          \thybridfilexfer-pc push [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <SRC>... <REMOTE_DEST>\n\
          \thybridfilexfer-pc pull [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <REMOTE_SRC>... <LOCAL_DEST>\n\
          \thybridfilexfer-pc ls   --ctrl ADDR:PORT [--token TOK] [REMOTE_DIR]\n\
@@ -34,13 +40,13 @@ fn print_usage() {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UsbMode {
+pub(crate) enum UsbMode {
     Adb,
     WinUsb,
     Rndis,
 }
 
-fn parse_usb_mode(s: &str) -> Result<UsbMode, String> {
+pub(crate) fn parse_usb_mode(s: &str) -> Result<UsbMode, String> {
     match s.to_ascii_lowercase().as_str() {
         "adb" => Ok(UsbMode::Adb),
         "winusb" => Ok(UsbMode::WinUsb),
@@ -49,7 +55,7 @@ fn parse_usb_mode(s: &str) -> Result<UsbMode, String> {
     }
 }
 
-fn adb_command(adb_port: Option<u16>, device: Option<&str>) -> Command {
+pub(crate) fn adb_command(adb_port: Option<u16>, device: Option<&str>) -> Command {
     let mut cmd = Command::new("adb");
     if let Some(p) = adb_port {
         cmd.arg("-P").arg(p.to_string());
@@ -60,7 +66,7 @@ fn adb_command(adb_port: Option<u16>, device: Option<&str>) -> Command {
     cmd
 }
 
-struct UsbModeGuard {
+pub(crate) struct UsbModeGuard {
     adb_port: Option<u16>,
     device: Option<String>,
     original_functions: String,
@@ -68,7 +74,7 @@ struct UsbModeGuard {
 }
 
 impl UsbModeGuard {
-    fn enable_rndis(adb_port: Option<u16>, device: Option<&str>) -> Result<(Self, String), String> {
+    pub(crate) fn enable_rndis(adb_port: Option<u16>, device: Option<&str>) -> Result<(Self, String), String> {
         let get_out = adb_command(adb_port, device)
             .args(["shell", "svc", "usb", "getFunctions"])
             .output()
@@ -168,7 +174,7 @@ fn extract_ipv4(ip_addr_output: &str) -> Option<String> {
     None
 }
 
-fn parse_storage(s: &str) -> Result<StorageType, String> {
+pub(crate) fn parse_storage(s: &str) -> Result<StorageType, String> {
     match s.to_ascii_lowercase().as_str() {
         "ssd" | "nvme" | "ufs" => Ok(StorageType::Ssd),
         "hdd" => Ok(StorageType::Hdd),
@@ -176,7 +182,7 @@ fn parse_storage(s: &str) -> Result<StorageType, String> {
     }
 }
 
-fn parse_checksum(s: &str) -> Result<ChecksumMode, String> {
+pub(crate) fn parse_checksum(s: &str) -> Result<ChecksumMode, String> {
     match s.to_ascii_lowercase().as_str() {
         "none" | "off" => Ok(ChecksumMode::None),
         "fast32" | "on" => Ok(ChecksumMode::Fast32),
@@ -184,7 +190,7 @@ fn parse_checksum(s: &str) -> Result<ChecksumMode, String> {
     }
 }
 
-fn connect_control(
+pub(crate) fn connect_control(
     ctrl_addr: &str,
     storage_type: StorageType,
     checksum_mode: ChecksumMode,
@@ -210,7 +216,7 @@ fn connect_control(
     Ok((ctrl, resp))
 }
 
-fn connect_data_channels(addrs: &[String], streams_per_channel: usize, session_id: u64) -> io::Result<Vec<DataChannel>> {
+pub(crate) fn connect_data_channels(addrs: &[String], streams_per_channel: usize, session_id: u64) -> io::Result<Vec<DataChannel>> {
     let mut out = Vec::with_capacity(addrs.len() * streams_per_channel);
     let mut cid: u16 = 0;
     for (i, addr) in addrs.iter().enumerate() {
@@ -291,7 +297,7 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
     let mut channels_arg = String::new();
     let mut streams_per_channel = 2usize;
     let mut usb_streams = 4usize;
-    let mut usb_mode = UsbMode::Adb;
+    let mut usb_mode = UsbMode::WinUsb;
     let mut device: Option<String> = None;
     let mut adb_port: Option<u16> = None;
     let mut daemon_port: u16 = DEFAULT_PORT;
@@ -729,19 +735,43 @@ fn verify_file_equal(a: &Path, b: &Path) -> Result<(), String> {
     }
 }
 
+fn cmd_gui(args: &[String]) -> Result<(), String> {
+    let mut listen = "127.0.0.1:5742".to_string();
+    let mut open_browser = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" | "-l" => {
+                i += 1;
+                listen = args.get(i).ok_or("missing --listen value")?.clone();
+            }
+            "--no-open" => {
+                open_browser = false;
+            }
+            other => return Err(format!("unknown arg for gui: {other}")),
+        }
+        i += 1;
+    }
+    web_gui::run_web_gui(&listen, open_browser)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
+    let res = if args.is_empty() {
+        cmd_gui(&[])
+    } else if matches!(args[0].as_str(), "--help" | "-h" | "help") {
         print_usage();
         return;
-    }
-    let res = match args[0].as_str() {
-        "push" => cmd_push_or_pull(true, &args[1..]),
-        "pull" => cmd_push_or_pull(false, &args[1..]),
-        "ls" => cmd_ls(&args[1..]),
-        "adb-forward" => cmd_adb_forward(&args[1..]),
-        "bench" => cmd_bench(&args[1..]),
-        other => Err(format!("unknown subcommand: {other}")),
+    } else {
+        match args[0].as_str() {
+            "gui" => cmd_gui(&args[1..]),
+            "push" => cmd_push_or_pull(true, &args[1..]),
+            "pull" => cmd_push_or_pull(false, &args[1..]),
+            "ls" => cmd_ls(&args[1..]),
+            "adb-forward" => cmd_adb_forward(&args[1..]),
+            "bench" => cmd_bench(&args[1..]),
+            other => Err(format!("unknown subcommand: {other}")),
+        }
     };
     if let Err(e) = res {
         eprintln!("error: {e}");

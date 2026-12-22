@@ -592,23 +592,102 @@ pub fn read_str_u32<R: Read>(r: &mut R) -> io::Result<String> {
     String::from_utf8(buf).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8"))
 }
 
-/// Fast lightweight non-cryptographic 32-bit chunk checksum (FNV-1a variant with avalanche).
-/// Used only when ChecksumMode::Fast32 is negotiated; zero extra dependencies and minimal power.
+const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Streaming 32-bit chunk checksum (FNV-1a 64-bit word variant with avalanche).
+/// Produces the exact same digest as `fast_checksum32` / `chunk_checksum32` even when fed
+/// across arbitrary packet boundaries (e.g. WinUSB `A_WRTE` segments).
+#[derive(Debug, Clone)]
+pub struct ChunkHasher32 {
+    h: u64,
+    rem: [u8; 8],
+    rem_len: usize,
+}
+
+impl ChunkHasher32 {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            h: FNV64_OFFSET,
+            rem: [0u8; 8],
+            rem_len: 0,
+        }
+    }
+
+    /// Creates a hasher seeded with `(file_id, offset)` so wrong offsets, wrong files,
+    /// or reordered/truncated chunks cannot silently pass verification.
+    #[inline]
+    pub fn new_for_chunk(file_id: u32, offset: u64) -> Self {
+        let mut s = Self::new();
+        s.h ^= file_id as u64;
+        s.h = s.h.wrapping_mul(FNV64_PRIME).rotate_left(13);
+        s.h ^= offset;
+        s.h = s.h.wrapping_mul(FNV64_PRIME).rotate_left(13);
+        s
+    }
+
+    #[inline]
+    pub fn update(&mut self, mut data: &[u8]) {
+        if self.rem_len > 0 {
+            let need = 8 - self.rem_len;
+            let take = need.min(data.len());
+            self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&data[..take]);
+            self.rem_len += take;
+            data = &data[take..];
+            if self.rem_len == 8 {
+                let word = u64::from_le_bytes(self.rem);
+                self.h ^= word;
+                self.h = self.h.wrapping_mul(FNV64_PRIME).rotate_left(13);
+                self.rem_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            let word = u64::from_le_bytes(c.try_into().unwrap());
+            self.h ^= word;
+            self.h = self.h.wrapping_mul(FNV64_PRIME).rotate_left(13);
+        }
+        let tail = chunks.remainder();
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len();
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> u32 {
+        let mut h = self.h;
+        for &b in &self.rem[..self.rem_len] {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV64_PRIME);
+        }
+        (h ^ (h >> 32)) as u32
+    }
+}
+
+impl Default for ChunkHasher32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fast lightweight non-cryptographic 32-bit checksum (FNV-1a variant with avalanche).
+/// Used for `SmallPack` frames when `ChecksumMode::Fast32` is negotiated.
 #[inline]
 pub fn fast_checksum32(data: &[u8]) -> u32 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let word = u64::from_le_bytes(c.try_into().unwrap());
-        h ^= word;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        h = h.rotate_left(13);
-    }
-    for &b in chunks.remainder() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (h ^ (h >> 32)) as u32
+    let mut hasher = ChunkHasher32::new();
+    hasher.update(data);
+    hasher.finish()
+}
+
+/// Fast metadata-bound 32-bit chunk checksum incorporating `(file_id, offset)` into the seed.
+/// Used for `DataChunk` frames when `ChecksumMode::Fast32` is negotiated.
+#[inline]
+pub fn chunk_checksum32(data: &[u8], file_id: u32, offset: u64) -> u32 {
+    let mut hasher = ChunkHasher32::new_for_chunk(file_id, offset);
+    hasher.update(data);
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -670,5 +749,32 @@ mod tests {
         assert_eq!(sdec.storage_type, StorageType::Hdd);
         assert_eq!(sdec.ifaces.len(), 1);
         assert_eq!(sdec.ifaces[0].name, "wlan0");
+    }
+
+    #[test]
+    fn chunk_checksum_streaming_and_metadata_binding() {
+        let data = b"HybridFileXfer-rs streaming chunk verification payload 0123456789!";
+        let one_shot = chunk_checksum32(data, 7, 1024);
+
+        // Streaming across arbitrary unaligned boundaries must match one-shot exactly.
+        let mut h = ChunkHasher32::new_for_chunk(7, 1024);
+        h.update(&data[..3]);
+        h.update(&data[3..11]);
+        h.update(&data[11..29]);
+        h.update(&data[29..]);
+        assert_eq!(h.finish(), one_shot);
+
+        // Changing file_id, offset, or any byte must change the checksum.
+        assert_ne!(chunk_checksum32(data, 8, 1024), one_shot);
+        assert_ne!(chunk_checksum32(data, 7, 2048), one_shot);
+        let mut flipped = data.to_vec();
+        flipped[17] ^= 0x01;
+        assert_ne!(chunk_checksum32(&flipped, 7, 1024), one_shot);
+
+        // SmallPack fast_checksum32 also matches streaming ChunkHasher32::new().
+        let mut sh = ChunkHasher32::new();
+        sh.update(&data[..5]);
+        sh.update(&data[5..]);
+        assert_eq!(sh.finish(), fast_checksum32(data));
     }
 }
