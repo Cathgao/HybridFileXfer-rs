@@ -327,7 +327,7 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
         }
         ("POST", "/api/remote/ls") => {
             if state.has_active_transfer() {
-                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+                return send_json(&mut writer, 200, &busy_err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
             }
             let target = json::parse(body_str)
                 .ok()
@@ -353,7 +353,7 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
         }
         ("POST", "/api/remote/mkdir") => {
             if state.has_active_transfer() {
-                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+                return send_json(&mut writer, 200, &busy_err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
             }
             let cfg = state.config_snapshot();
             let resp = match json::parse(body_str) {
@@ -371,7 +371,7 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
         }
         ("POST", "/api/remote/delete") => {
             if state.has_active_transfer() {
-                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+                return send_json(&mut writer, 200, &busy_err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
             }
             let cfg = state.config_snapshot();
             let resp = match json::parse(body_str) {
@@ -389,7 +389,7 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
         }
         ("POST", "/api/remote/delete_batch") => {
             if state.has_active_transfer() {
-                return send_json(&mut writer, 200, &err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
+                return send_json(&mut writer, 200, &busy_err_json("传输正在进行中，请等待完成或取消后再操作远端文件"));
             }
             let cfg = state.config_snapshot();
             let resp = match json::parse(body_str) {
@@ -481,6 +481,10 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
 
 fn err_json(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":{}}}", escape_str(msg))
+}
+
+fn busy_err_json(msg: &str) -> String {
+    format!("{{\"ok\":false,\"busy\":true,\"error\":{}}}", escape_str(msg))
 }
 
 fn send_json(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {

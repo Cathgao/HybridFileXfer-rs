@@ -738,6 +738,11 @@ function setRemoteConnected(ok) {
 async function loadRemote(path) {
   const res = await api('/api/remote/ls', { path: path || '/sdcard' });
   if (!res.ok) {
+    if (res.busy) {
+      el('remotePath').value = state.remote.path || '/sdcard';
+      toast(res.error, 'err');
+      return;
+    }
     setRemoteConnected(false);
     el('remoteInfo').textContent = '未连接';
     toast('远端目录读取失败: ' + res.error, 'err');
