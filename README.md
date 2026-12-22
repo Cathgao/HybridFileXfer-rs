@@ -23,6 +23,7 @@
 4. **平台 I/O 与多轨调度优化**
    - Linux/Android 端使用 `sendfile` / `MSG_MORE` / `pwrite`；Windows TCP 端合并帧头与首批载荷并复用发送缓冲。
    - 按链路实时吞吐动态分片与工作窃取，支持 `SMALL_PACK` 小文件流式打包和 `SSD/HDD` 自适应写盘。
+   - 多选批量传输复用同一 HFX2 / WinUSB 会话（保留逐项历史与监控）；覆盖传输或拉取至无同名目标目录时自动跳过 `CAP_RESUME` 探测，且服务端递归扫描受总条数上限保护。
 5. **开箱即用**
    - Windows Release 单文件，内置 Web GUI；Android 端直接集成守护进程服务。
 
