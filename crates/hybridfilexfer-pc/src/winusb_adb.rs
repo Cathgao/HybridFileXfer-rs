@@ -42,6 +42,8 @@ pub fn run_winusb_push_or_pull_with_stats(
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<hybridfilexfer_core::stats::TransferStats>>>>,
     >,
     _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    _overwrite: bool,
+    _skipped_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<(), String> {
     Err("--usb-mode winusb is only supported on Windows".into())
 }
@@ -49,7 +51,7 @@ pub fn run_winusb_push_or_pull_with_stats(
 #[cfg(windows)]
 pub use imp::{
     run_winusb_push_or_pull, run_winusb_push_or_pull_with_stats, winusb_connect_and_launch,
-    winusb_delete, winusb_list_dir, winusb_mkdir,
+    winusb_delete, winusb_delete_batch, winusb_list_dir, winusb_mkdir,
 };
 
 #[cfg(windows)]
@@ -62,9 +64,9 @@ mod imp {
     use std::os::windows::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -105,7 +107,9 @@ mod imp {
     const HOST_MAX_DATA: u32 = 1024 * 1024;
     const INITIAL_DELAYED_ACK_BYTES: u32 = 32 * 1024 * 1024;
     const DELAYED_ACK_BATCH_BYTES: u32 = 2 * 1024 * 1024;
-    const RX_POOL_BUFFERS: usize = 64;
+    const RX_POOL_BUFFERS: usize = 96;
+    const RX_RING_DEPTH: usize = 8;
+    const RX_RING_BUF_SIZE: usize = 1024 * 1024;
     const TX_RING_DEPTH: usize = 32;
     const USB_REPLAY_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
     const WIFI_REPLAY_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
@@ -124,6 +128,7 @@ mod imp {
     const DIGCF_PRESENT: u32 = 0x02;
     const DIGCF_DEVICEINTERFACE: u32 = 0x10;
     const ERROR_IO_PENDING: u32 = 997;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
     const SHORT_PACKET_TERMINATE: u32 = 0x01;
     const AUTO_CLEAR_STALL: u32 = 0x02;
@@ -241,6 +246,7 @@ mod imp {
             name: *const u16,
         ) -> Handle;
         fn ResetEvent(h: Handle) -> Bool;
+        fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
         fn LocalFree(p: *mut c_void) -> *mut c_void;
     }
 
@@ -1010,17 +1016,210 @@ mod imp {
                 let aligned = ((rem + mps - 1) / mps) * mps;
                 let want = aligned.min(self.usb.max_transfer_in);
                 let cur_len = payload_sink.len();
-                // SAFETY: WinUsb_ReadPipe immediately writes `xfer` bytes into this exact buffer.
-                if payload_sink.capacity() < cur_len + want {
-                    payload_sink.reserve(cur_len + want - payload_sink.capacity());
-                }
-                payload_sink.resize(cur_len + want, 0);
-                let n = self.read_once(&mut payload_sink[cur_len..cur_len + want])?;
+                payload_sink.reserve(want);
+                // SAFETY: `reserve(want)` guarantees `want` bytes of valid writable spare
+                // capacity, and `WinUsb_ReadPipe` writes `xfer` bytes into it before `set_len`.
+                let spare = payload_sink.spare_capacity_mut();
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(spare.as_mut_ptr() as *mut u8, want)
+                };
+                let n = self.read_once(dst)?;
                 let take = n.min(rem);
-                payload_sink.truncate(cur_len + take);
+                unsafe {
+                    payload_sink.set_len(cur_len + take);
+                }
                 rem -= take;
             }
             Ok((cmd, arg0, arg1, len))
+        }
+    }
+
+    /// Pipelined OVERLAPPED async bulk-IN ring for high-throughput PULL.
+    /// Keeps `RX_RING_DEPTH` 1 MiB reads continuously queued in xHCI so the USB 10Gbps
+    /// bus never stalls between packets, and eliminates per-header syscalls & memset.
+    struct PipelinedUsbRx {
+        usb: Arc<WinUsbAdb>,
+        slots: Vec<OvSlot>,
+        cur_slot: usize,
+        cur_pos: usize,
+        cur_len: usize,
+        has_cur: bool,
+    }
+
+    impl PipelinedUsbRx {
+        fn new(usb: Arc<WinUsbAdb>) -> io::Result<Self> {
+            let mps = (usb.max_packet_in as usize).max(512);
+            let slot_len = (RX_RING_BUF_SIZE.min(usb.max_transfer_in) / mps) * mps;
+            let slot_len = slot_len.max(mps);
+            let mut slots = Vec::with_capacity(RX_RING_DEPTH);
+            for _ in 0..RX_RING_DEPTH {
+                slots.push(OvSlot {
+                    buf: vec![0u8; slot_len].into_boxed_slice(),
+                    ov: Overlapped {
+                        internal: 0,
+                        internal_high: 0,
+                        offset: 0,
+                        offset_high: 0,
+                        h_event: unsafe { CreateEventW(null(), 1, 0, null()) },
+                    },
+                    submitted: false,
+                });
+            }
+            let mut rx = Self {
+                usb,
+                slots,
+                cur_slot: 0,
+                cur_pos: 0,
+                cur_len: 0,
+                has_cur: false,
+            };
+            for i in 0..rx.slots.len() {
+                rx.submit(i)?;
+            }
+            Ok(rx)
+        }
+
+        fn submit(&mut self, idx: usize) -> io::Result<()> {
+            let slot = &mut self.slots[idx];
+            unsafe {
+                ResetEvent(slot.ov.h_event);
+                slot.ov.internal = 0;
+                slot.ov.internal_high = 0;
+                slot.ov.offset = 0;
+                slot.ov.offset_high = 0;
+                let mut xfer: u32 = 0;
+                let ok = WinUsb_ReadPipe(
+                    self.usb.iface,
+                    self.usb.pipe_in,
+                    slot.buf.as_mut_ptr(),
+                    slot.buf.len() as u32,
+                    &mut xfer,
+                    &mut slot.ov,
+                );
+                if ok == 0 {
+                    let err = GetLastError();
+                    if err != ERROR_IO_PENDING {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("WinUsb_ReadPipe(async rx) err={err}"),
+                        ));
+                    }
+                }
+                slot.submitted = true;
+            }
+            Ok(())
+        }
+
+        fn ensure_data<F: Fn() -> bool>(&mut self, should_stop: &F) -> io::Result<()> {
+            loop {
+                if self.has_cur && self.cur_pos < self.cur_len {
+                    return Ok(());
+                }
+                if self.has_cur {
+                    let done_idx = self.cur_slot;
+                    self.has_cur = false;
+                    self.cur_pos = 0;
+                    self.cur_len = 0;
+                    self.submit(done_idx)?;
+                    self.cur_slot = (done_idx + 1) % self.slots.len();
+                }
+                let idx = self.cur_slot;
+                let mut xfer: u32 = 0;
+                loop {
+                    let wr = unsafe { WaitForSingleObject(self.slots[idx].ov.h_event, 200) };
+                    if wr == WAIT_TIMEOUT {
+                        if should_stop() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "async rx stopped",
+                            ));
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                let slot = &mut self.slots[idx];
+                let ok = unsafe {
+                    WinUsb_GetOverlappedResult(self.usb.iface, &mut slot.ov, &mut xfer, 1)
+                };
+                slot.submitted = false;
+                if ok == 0 {
+                    return Err(last_err("GetOverlappedResult(async rx)"));
+                }
+                if xfer == 0 {
+                    self.submit(idx)?;
+                    self.cur_slot = (idx + 1) % self.slots.len();
+                    continue;
+                }
+                self.cur_pos = 0;
+                self.cur_len = xfer as usize;
+                self.has_cur = true;
+                return Ok(());
+            }
+        }
+
+        fn read_msg<F: Fn() -> bool>(
+            &mut self,
+            payload_sink: &mut Vec<u8>,
+            should_stop: F,
+        ) -> io::Result<(u32, u32, u32, usize)> {
+            let mut hdr = [0u8; 24];
+            let mut h_off = 0usize;
+            while h_off < 24 {
+                self.ensure_data(&should_stop)?;
+                let avail = self.cur_len - self.cur_pos;
+                let take = (24 - h_off).min(avail);
+                let src = &self.slots[self.cur_slot].buf[self.cur_pos..self.cur_pos + take];
+                hdr[h_off..h_off + take].copy_from_slice(src);
+                self.cur_pos += take;
+                h_off += take;
+            }
+            let (cmd, arg0, arg1, len) = decode_adb_header(&hdr)?;
+            payload_sink.clear();
+            if len == 0 {
+                return Ok((cmd, arg0, arg1, 0));
+            }
+            payload_sink.reserve(len);
+            let mut rem = len;
+            while rem > 0 {
+                self.ensure_data(&should_stop)?;
+                let avail = self.cur_len - self.cur_pos;
+                let take = rem.min(avail);
+                let src = &self.slots[self.cur_slot].buf[self.cur_pos..self.cur_pos + take];
+                payload_sink.extend_from_slice(src);
+                self.cur_pos += take;
+                rem -= take;
+            }
+            Ok((cmd, arg0, arg1, len))
+        }
+
+        /// Cancels pending host-side WinUSB reads and reaps every submitted OVERLAPPED slot
+        /// before buffers are freed (prevents dangling kernel DMA pointers).
+        fn shutdown(&mut self) {
+            self.usb.abort_pipe_in();
+            for slot in &mut self.slots {
+                if slot.submitted {
+                    let mut xfer: u32 = 0;
+                    unsafe {
+                        let _ = WinUsb_GetOverlappedResult(
+                            self.usb.iface,
+                            &mut slot.ov,
+                            &mut xfer,
+                            1,
+                        );
+                    }
+                    slot.submitted = false;
+                }
+            }
+            self.has_cur = false;
+        }
+    }
+
+    impl Drop for PipelinedUsbRx {
+        fn drop(&mut self) {
+            if self.slots.iter().any(|s| s.submitted) {
+                self.shutdown();
+            }
         }
     }
 
@@ -1243,69 +1442,245 @@ mod imp {
         Ok((ctrl_remote, sh))
     }
 
+    struct CachedUsbSession {
+        usb: Arc<WinUsbAdb>,
+        reader: ExactUsbReader,
+        rbuf: Vec<u8>,
+        peer_max: u32,
+        has_dack: bool,
+        next_local_id: u32,
+        /// Reused HFX2 control TCP stream `(port, local_id, remote_id)` so browse/mkdir/delete
+        /// never drop/reopen the WinUSB handle or trigger composite MTP disconnects.
+        ctrl_stream: Option<(u16, u32, u32)>,
+    }
+
+    impl CachedUsbSession {
+        fn new(usb: Arc<WinUsbAdb>, peer_max: u32, has_dack: bool) -> Self {
+            let reader = ExactUsbReader::new(Arc::clone(&usb));
+            Self {
+                usb,
+                reader,
+                rbuf: Vec::with_capacity(64 * 1024),
+                peer_max,
+                has_dack,
+                next_local_id: 300,
+                ctrl_stream: None,
+            }
+        }
+
+        fn alloc_local_id(&mut self) -> u32 {
+            self.alloc_local_id_block(1)
+        }
+
+        fn alloc_local_id_block(&mut self, count: u32) -> u32 {
+            let id = self.next_local_id;
+            let next = self.next_local_id.saturating_add(count.max(1));
+            self.next_local_id = if next >= 50_000 { 300 } else { next };
+            id
+        }
+
+        fn close_ctrl_stream(&mut self) {
+            if let Some((_, lid, rid)) = self.ctrl_stream.take() {
+                let _ = self.usb.send_msg(A_CLSE, lid, rid, &[]);
+            }
+        }
+
+        fn ensure_ctrl_stream(
+            &mut self,
+            port: u16,
+            storage_type: StorageType,
+            checksum_mode: ChecksumMode,
+            token: &str,
+        ) -> io::Result<(u32, u32, Option<ServerHello>)> {
+            if let Some((cur_port, lid, rid)) = self.ctrl_stream {
+                if cur_port == port {
+                    return Ok((lid, rid, None));
+                }
+                self.close_ctrl_stream();
+            }
+            let lid = self.alloc_local_id();
+            let (rid, sh) = open_hfx_ctrl_session(
+                &self.usb,
+                &mut self.reader,
+                &mut self.rbuf,
+                lid,
+                port,
+                self.has_dack,
+                self.peer_max,
+                storage_type,
+                checksum_mode,
+                token,
+            )?;
+            self.ctrl_stream = Some((port, lid, rid));
+            Ok((lid, rid, Some(sh)))
+        }
+    }
+
+    fn usb_session_cache() -> &'static Mutex<Option<CachedUsbSession>> {
+        static CACHE: OnceLock<Mutex<Option<CachedUsbSession>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn with_rpc_session<T, F>(
+        port: u16,
+        storage_type: StorageType,
+        checksum_mode: ChecksumMode,
+        token: &str,
+        mut f: F,
+    ) -> Result<T, String>
+    where
+        F: FnMut(&mut CachedUsbSession, u32, u32, Option<ServerHello>) -> io::Result<Result<T, String>>,
+    {
+        let mut guard = usb_session_cache().lock().unwrap();
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let (usb, peer_max, has_dack) =
+                    open_with_retry().map_err(|e| format!("WinUSB 打开失败: {e}"))?;
+                *guard = Some(CachedUsbSession::new(usb, peer_max, has_dack));
+            }
+            let sess = guard.as_mut().unwrap();
+            let (lid, rid, opt_hello) = match sess.ensure_ctrl_stream(
+                port,
+                storage_type,
+                checksum_mode,
+                token,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("WinUSB 连接端口 {port} 失败: {e}");
+                    *guard = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+            match f(sess, lid, rid, opt_hello) {
+                Ok(app_res) => return app_res,
+                Err(io_err) => {
+                    // Close only the stale HFX2 control stream first; keep WinUSB open if possible!
+                    sess.close_ctrl_stream();
+                    last_err = io_err.to_string();
+                    if attempt == 0 {
+                        continue;
+                    }
+                    *guard = None;
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn winusb_connect_and_launch(
         port: u16,
         storage_type: StorageType,
         checksum_mode: ChecksumMode,
         token: &str,
     ) -> Result<(ServerHello, u64), String> {
-        let (usb, peer_max, has_dack) =
-            open_with_retry().map_err(|e| format!("WinUSB 打开失败（请确保已关闭 adb.exe）: {e}"))?;
-        let mut reader = ExactUsbReader::new(Arc::clone(&usb));
-        let mut rbuf = Vec::with_capacity(64 * 1024);
+        let mut guard = usb_session_cache().lock().unwrap();
+        if guard.is_none() {
+            let (usb, peer_max, has_dack) =
+                open_with_retry().map_err(|e| format!("WinUSB 打开失败（请确保已关闭 adb.exe）: {e}"))?;
+            *guard = Some(CachedUsbSession::new(usb, peer_max, has_dack));
+        }
         let t0 = Instant::now();
 
-        // 1. Fast path: daemon already listening on `port`.
-        let mut connected = open_hfx_ctrl_session(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            200,
-            port,
-            has_dack,
-            peer_max,
-            storage_type,
-            checksum_mode,
-            token,
-        )
-        .ok()
-        .map(|(rid, sh)| (200u32, rid, sh));
+        // 1. Fast path: reuse cached session (and existing control stream if open).
+        if let Some(sess) = guard.as_mut() {
+            sess.close_ctrl_stream();
+            if let Ok((lid, rid, Some(sh))) =
+                sess.ensure_ctrl_stream(port, storage_type, checksum_mode, token)
+            {
+                if winusb_ctrl_rpc(
+                    &sess.usb,
+                    &mut sess.reader,
+                    &mut sess.rbuf,
+                    lid,
+                    rid,
+                    sess.has_dack,
+                    ControlOp::Ping,
+                    b"hfx",
+                )
+                .is_ok()
+                {
+                    let rtt_ms = t0.elapsed().as_millis() as u64;
+                    return Ok((sh, rtt_ms));
+                }
+                sess.close_ctrl_stream();
+            }
+        }
 
-        // 2. Otherwise auto-launch the Android app via non-root `shell:am start` over WinUSB!
+        // 2. If fast path failed, reopen once (in case USB handle went stale) and auto-launch app.
+        let mut sess = match guard.take() {
+            Some(s) => s,
+            None => {
+                let (usb, peer_max, has_dack) =
+                    open_with_retry().map_err(|e| format!("WinUSB 打开失败（请确保已关闭 adb.exe）: {e}"))?;
+                CachedUsbSession::new(usb, peer_max, has_dack)
+            }
+        };
+        let mut connected = sess
+            .ensure_ctrl_stream(port, storage_type, checksum_mode, token)
+            .ok();
         if connected.is_none() {
+            // Try auto-launching on the existing USB handle first (no A_CNXN reset).
             let launch_cmd = format!(
                 "am start -n com.hybridfilexfer.rs/.MainActivity --ez auto_start true --ei port {port}"
             );
-            let _ = run_winusb_shell_cmd(&usb, &mut reader, &mut rbuf, 201, has_dack, &launch_cmd);
-            for attempt in 0..25 {
+            let shell_lid = sess.alloc_local_id();
+            if run_winusb_shell_cmd(
+                &sess.usb,
+                &mut sess.reader,
+                &mut sess.rbuf,
+                shell_lid,
+                sess.has_dack,
+                &launch_cmd,
+            )
+            .is_err()
+            {
+                // Release exclusive WinUSB handle BEFORE reopening (otherwise CreateFileW returns err=5).
+                drop(sess);
+                let (usb, peer_max, has_dack) =
+                    open_with_retry().map_err(|e| format!("WinUSB 打开失败（请确保已关闭 adb.exe）: {e}"))?;
+                sess = CachedUsbSession::new(usb, peer_max, has_dack);
+                let shell_lid = sess.alloc_local_id();
+                let _ = run_winusb_shell_cmd(
+                    &sess.usb,
+                    &mut sess.reader,
+                    &mut sess.rbuf,
+                    shell_lid,
+                    sess.has_dack,
+                    &launch_cmd,
+                );
+            }
+            for _ in 0..25 {
                 thread::sleep(Duration::from_millis(200));
-                let lid = 210 + attempt;
-                if let Ok((rid, sh)) = open_hfx_ctrl_session(
-                    &usb,
-                    &mut reader,
-                    &mut rbuf,
-                    lid,
-                    port,
-                    has_dack,
-                    peer_max,
-                    storage_type,
-                    checksum_mode,
-                    token,
-                ) {
-                    connected = Some((lid, rid, sh));
+                if let Ok(v) = sess.ensure_ctrl_stream(port, storage_type, checksum_mode, token) {
+                    connected = Some(v);
                     break;
                 }
             }
         }
 
-        let (lid, rid, sh) = connected.ok_or_else(|| {
-            format!(
+        let Some((lid, rid, Some(sh))) = connected else {
+            return Err(format!(
                 "已尝试通过 WinUSB 自动拉起手机 App，但 {port} 端口仍未响应（请确认手机已授予权限且端口未被占用）"
-            )
-        })?;
-        let _ = winusb_ctrl_rpc(&usb, &mut reader, &mut rbuf, lid, rid, has_dack, ControlOp::Ping, b"hfx");
+            ));
+        };
+        let _ = winusb_ctrl_rpc(
+            &sess.usb,
+            &mut sess.reader,
+            &mut sess.rbuf,
+            lid,
+            rid,
+            sess.has_dack,
+            ControlOp::Ping,
+            b"hfx",
+        );
         let rtt_ms = t0.elapsed().as_millis() as u64;
-        let _ = usb.send_msg(A_CLSE, lid, rid, &[]);
+        *guard = Some(sess);
         Ok((sh, rtt_ms))
     }
 
@@ -1314,126 +1689,122 @@ mod imp {
         dir: &str,
         token: &str,
     ) -> Result<(String, Vec<hybridfilexfer_core::protocol::FileEntry>), String> {
-        let (usb, peer_max, has_dack) =
-            open_with_retry().map_err(|e| format!("WinUSB 打开失败: {e}"))?;
-        let mut reader = ExactUsbReader::new(Arc::clone(&usb));
-        let mut rbuf = Vec::with_capacity(64 * 1024);
-        let (rid, sh) = open_hfx_ctrl_session(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            240,
-            port,
-            has_dack,
-            peer_max,
-            StorageType::Ssd,
-            ChecksumMode::None,
-            token,
-        )
-        .map_err(|e| format!("WinUSB 连接端口 {port} 失败: {e}"))?;
-        let mut req = Vec::new();
-        hybridfilexfer_core::protocol::put_str_u32(&mut req, dir).map_err(|e| e.to_string())?;
-        let (op, payload) = winusb_ctrl_rpc(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            240,
-            rid,
-            has_dack,
-            ControlOp::ListDir,
-            &req,
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = usb.send_msg(A_CLSE, 240, rid, &[]);
-        if op == ControlOp::Error {
-            return Err(String::from_utf8_lossy(&payload).into_owned());
-        }
-        let entries = hybridfilexfer_core::session::decode_list_dir_resp(&payload)
-            .map_err(|e| e.to_string())?;
-        let resolved = if dir.trim().is_empty() {
-            sh.root_dir
-        } else {
-            dir.to_string()
-        };
-        Ok((resolved, entries))
+        with_rpc_session(port, StorageType::Ssd, ChecksumMode::None, token, |sess, lid, rid, opt_sh| {
+            let mut req = Vec::new();
+            if let Err(e) = hybridfilexfer_core::protocol::put_str_u32(&mut req, dir) {
+                return Ok(Err(e.to_string()));
+            }
+            let (op, payload) = winusb_ctrl_rpc(
+                &sess.usb,
+                &mut sess.reader,
+                &mut sess.rbuf,
+                lid,
+                rid,
+                sess.has_dack,
+                ControlOp::ListDir,
+                &req,
+            )?;
+            if op == ControlOp::Error {
+                return Ok(Err(String::from_utf8_lossy(&payload).into_owned()));
+            }
+            let entries = match hybridfilexfer_core::session::decode_list_dir_resp(&payload) {
+                Ok(e) => e,
+                Err(e) => return Ok(Err(e.to_string())),
+            };
+            let resolved = if dir.trim().is_empty() {
+                opt_sh.map(|s| s.root_dir).unwrap_or_else(|| "/sdcard/".into())
+            } else {
+                dir.to_string()
+            };
+            Ok(Ok((resolved, entries)))
+        })
     }
 
     pub fn winusb_mkdir(port: u16, path: &str, token: &str) -> Result<bool, String> {
-        let (usb, peer_max, has_dack) =
-            open_with_retry().map_err(|e| format!("WinUSB 打开失败: {e}"))?;
-        let mut reader = ExactUsbReader::new(Arc::clone(&usb));
-        let mut rbuf = Vec::with_capacity(64 * 1024);
-        let (rid, _) = open_hfx_ctrl_session(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            241,
-            port,
-            has_dack,
-            peer_max,
-            StorageType::Ssd,
-            ChecksumMode::None,
-            token,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut req = Vec::new();
-        hybridfilexfer_core::protocol::put_str_u32(&mut req, path).map_err(|e| e.to_string())?;
-        let (op, payload) = winusb_ctrl_rpc(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            241,
-            rid,
-            has_dack,
-            ControlOp::Mkdir,
-            &req,
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = usb.send_msg(A_CLSE, 241, rid, &[]);
-        if op == ControlOp::BoolResp {
-            Ok(payload.first().copied().unwrap_or(0) != 0)
-        } else {
-            Err(String::from_utf8_lossy(&payload).into_owned())
-        }
+        with_rpc_session(port, StorageType::Ssd, ChecksumMode::None, token, |sess, lid, rid, _| {
+            let mut req = Vec::new();
+            if let Err(e) = hybridfilexfer_core::protocol::put_str_u32(&mut req, path) {
+                return Ok(Err(e.to_string()));
+            }
+            let (op, payload) = winusb_ctrl_rpc(
+                &sess.usb,
+                &mut sess.reader,
+                &mut sess.rbuf,
+                lid,
+                rid,
+                sess.has_dack,
+                ControlOp::Mkdir,
+                &req,
+            )?;
+            if op == ControlOp::BoolResp {
+                Ok(Ok(payload.first().copied().unwrap_or(0) != 0))
+            } else {
+                Ok(Err(String::from_utf8_lossy(&payload).into_owned()))
+            }
+        })
     }
 
     pub fn winusb_delete(port: u16, path: &str, token: &str) -> Result<bool, String> {
-        let (usb, peer_max, has_dack) =
-            open_with_retry().map_err(|e| format!("WinUSB 打开失败: {e}"))?;
-        let mut reader = ExactUsbReader::new(Arc::clone(&usb));
-        let mut rbuf = Vec::with_capacity(64 * 1024);
-        let (rid, _) = open_hfx_ctrl_session(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            242,
-            port,
-            has_dack,
-            peer_max,
-            StorageType::Ssd,
-            ChecksumMode::None,
-            token,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut req = Vec::new();
-        hybridfilexfer_core::protocol::put_str_u32(&mut req, path).map_err(|e| e.to_string())?;
-        let (op, payload) = winusb_ctrl_rpc(
-            &usb,
-            &mut reader,
-            &mut rbuf,
-            242,
-            rid,
-            has_dack,
-            ControlOp::Delete,
-            &req,
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = usb.send_msg(A_CLSE, 242, rid, &[]);
-        if op == ControlOp::BoolResp {
-            Ok(payload.first().copied().unwrap_or(0) != 0)
-        } else {
-            Err(String::from_utf8_lossy(&payload).into_owned())
+        with_rpc_session(port, StorageType::Ssd, ChecksumMode::None, token, |sess, lid, rid, _| {
+            let mut req = Vec::new();
+            if let Err(e) = hybridfilexfer_core::protocol::put_str_u32(&mut req, path) {
+                return Ok(Err(e.to_string()));
+            }
+            let (op, payload) = winusb_ctrl_rpc(
+                &sess.usb,
+                &mut sess.reader,
+                &mut sess.rbuf,
+                lid,
+                rid,
+                sess.has_dack,
+                ControlOp::Delete,
+                &req,
+            )?;
+            if op == ControlOp::BoolResp {
+                Ok(Ok(payload.first().copied().unwrap_or(0) != 0))
+            } else {
+                Ok(Err(String::from_utf8_lossy(&payload).into_owned()))
+            }
+        })
+    }
+
+    pub fn winusb_delete_batch(
+        port: u16,
+        paths: &[String],
+        token: &str,
+    ) -> Result<usize, String> {
+        if paths.is_empty() {
+            return Ok(0);
         }
+        with_rpc_session(port, StorageType::Ssd, ChecksumMode::None, token, |sess, lid, rid, _| {
+            let mut deleted = 0usize;
+            for path in paths {
+                let mut req = Vec::new();
+                if let Err(e) = hybridfilexfer_core::protocol::put_str_u32(&mut req, path) {
+                    return Ok(Err(e.to_string()));
+                }
+                let (op, payload) = winusb_ctrl_rpc(
+                    &sess.usb,
+                    &mut sess.reader,
+                    &mut sess.rbuf,
+                    lid,
+                    rid,
+                    sess.has_dack,
+                    ControlOp::Delete,
+                    &req,
+                )?;
+                if op == ControlOp::BoolResp {
+                    if payload.first().copied().unwrap_or(0) != 0 {
+                        deleted += 1;
+                    } else {
+                        return Ok(Err(format!("remote delete failed: {path}")));
+                    }
+                } else {
+                    return Ok(Err(String::from_utf8_lossy(&payload).into_owned()));
+                }
+            }
+            Ok(Ok(deleted))
+        })
     }
 
     fn recv_usb_stream_msg(
@@ -1792,29 +2163,47 @@ mod imp {
             channel_idx: usize,
             stats: &TransferStats,
         ) -> io::Result<()> {
-            if self.pos > 0 {
-                if self.pos >= self.buf.len() {
-                    self.buf.clear();
-                    self.pos = 0;
-                } else if self.pos >= 64 * 1024 {
+            let mut owned_buf: Option<Vec<u8>> = None;
+            let (data, owns_buf): (&[u8], bool) = if self.pos >= self.buf.len() {
+                // Zero-copy fast path: parse and write directly from the recycled packet slice.
+                self.buf.clear();
+                self.pos = 0;
+                (chunk, false)
+            } else {
+                // Tiny leftover header fragment buffered from previous packet.
+                if self.pos >= 64 * 1024 {
                     self.buf.drain(..self.pos);
                     self.pos = 0;
                 }
-            }
-            self.buf.extend_from_slice(chunk);
+                self.buf.extend_from_slice(chunk);
+                let taken = std::mem::take(&mut self.buf);
+                owned_buf = Some(taken);
+                (owned_buf.as_deref().unwrap(), true)
+            };
+            let mut cursor = if owns_buf { self.pos } else { 0 };
+            let total_len = data.len();
+
             loop {
                 if self.done {
                     break;
                 }
                 if self.cur_hdr.is_none() {
-                    if self.buf.len() - self.pos < DATA_HEADER_SIZE {
-                        break;
+                    if total_len - cursor < DATA_HEADER_SIZE {
+                        // Save the remaining <24 header bytes for the next packet.
+                        if !owns_buf && cursor < total_len {
+                            self.buf.clear();
+                            self.buf.extend_from_slice(&data[cursor..]);
+                            self.pos = 0;
+                        } else if owns_buf {
+                            self.pos = cursor;
+                            self.buf = owned_buf.unwrap();
+                        }
+                        return Ok(());
                     }
-                    let arr: [u8; DATA_HEADER_SIZE] =
-                        self.buf[self.pos..self.pos + DATA_HEADER_SIZE]
-                            .try_into()
-                            .unwrap();
-                    self.pos += DATA_HEADER_SIZE;
+                    let arr: [u8; DATA_HEADER_SIZE] = data[cursor..cursor + DATA_HEADER_SIZE]
+                        .try_into()
+                        .unwrap();
+                    cursor += DATA_HEADER_SIZE;
                     let hdr = DataFrameHeader::decode(&arr)?;
                     if hdr.frame_type == FrameType::EndOfStream {
                         self.done = true;
@@ -1833,7 +2222,7 @@ mod imp {
                             FrameType::DataChunk => {
                                 Some(ChunkHasher32::new_for_chunk(hdr.file_id, hdr.offset))
                             }
-                            FrameType::SmallPack => Some(ChunkHasher32::new()),
+                            // SmallPack is verified in one shot against `self.meta_acc` when complete.
                             _ => None,
                         }
                     } else {
@@ -1849,7 +2238,7 @@ mod imp {
                     self.cur_hdr = Some(hdr);
                 }
                 let hdr = self.cur_hdr.clone().unwrap();
-                let avail = self.buf.len() - self.pos;
+                let avail = total_len - cursor;
                 if self.cur_rem > 0 && avail == 0 {
                     break;
                 }
@@ -1857,18 +2246,14 @@ mod imp {
                 if take > 0 {
                     match hdr.frame_type {
                         FrameType::FileMeta => {
-                            self.meta_acc
-                                .extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                            self.meta_acc.extend_from_slice(&data[cursor..cursor + take]);
                         }
                         FrameType::DataChunk => {
-                            if self.skip_chunk {
-                                // Already finalized file (harmless failover replay); discard.
-                            } else {
+                            if !self.skip_chunk {
                                 let start = Instant::now();
                                 let entry_opt = match &self.cur_entry {
                                     Some(e) => Some(Arc::clone(e)),
                                     None => {
-                                        // Wait briefly if another stream is just finishing FileMeta.
                                         let mut found = None;
                                         let mut completed = false;
                                         for _ in 0..500 {
@@ -1897,7 +2282,7 @@ mod imp {
                                     }
                                 };
                                 if let Some(entry) = entry_opt {
-                                    let slice = &self.buf[self.pos..self.pos + take];
+                                    let slice = &data[cursor..cursor + take];
                                     if let Some(h) = self.cur_hasher.as_mut() {
                                         h.update(slice);
                                     }
@@ -1909,17 +2294,12 @@ mod imp {
                                 }
                             }
                         }
-                        FrameType::DirBatch => {
-                            self.meta_acc
-                                .extend_from_slice(&self.buf[self.pos..self.pos + take]);
-                        }
-                        FrameType::SmallPack => {
-                            self.meta_acc
-                                .extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                        FrameType::DirBatch | FrameType::SmallPack => {
+                            self.meta_acc.extend_from_slice(&data[cursor..cursor + take]);
                         }
                         _ => {}
                     }
-                    self.pos += take;
+                    cursor += take;
                     self.cur_rem -= take;
                 }
                 if self.cur_rem == 0 {
@@ -1967,7 +2347,8 @@ mod imp {
                             for _ in 0..cnt {
                                 let mut hdr_b = [0u8; 12];
                                 cur.read_exact(&mut hdr_b)?;
-                                let _mtime_ms = i64::from_le_bytes(hdr_b[0..8].try_into().unwrap());
+                                let _mtime_ms =
+                                    i64::from_le_bytes(hdr_b[0..8].try_into().unwrap());
                                 let _mode = u32::from_le_bytes(hdr_b[8..12].try_into().unwrap());
                                 let rel = hybridfilexfer_core::protocol::read_str_u32(&mut cur)?;
                                 let abs = safe_join(&table.dest_root, &rel)?;
@@ -1992,13 +2373,16 @@ mod imp {
                             for _ in 0..cnt {
                                 let mut meta_b = [0u8; 16];
                                 cur.read_exact(&mut meta_b)?;
-                                let sz = u32::from_le_bytes(meta_b[0..4].try_into().unwrap()) as usize;
-                                let mtime_ms = i64::from_le_bytes(meta_b[4..12].try_into().unwrap());
-                                let _mode = u32::from_le_bytes(meta_b[12..16].try_into().unwrap());
+                                let sz =
+                                    u32::from_le_bytes(meta_b[0..4].try_into().unwrap()) as usize;
+                                let mtime_ms =
+                                    i64::from_le_bytes(meta_b[4..12].try_into().unwrap());
+                                let _mode =
+                                    u32::from_le_bytes(meta_b[12..16].try_into().unwrap());
                                 let rel = hybridfilexfer_core::protocol::read_str_u32(&mut cur)?;
-                                let mut data = vec![0u8; sz];
+                                let mut fdata = vec![0u8; sz];
                                 if sz > 0 {
-                                    cur.read_exact(&mut data)?;
+                                    cur.read_exact(&mut fdata)?;
                                 }
                                 let abs = safe_join(&table.dest_root, &rel)?;
                                 SharedFileTable::ensure_parent(&abs)?;
@@ -2009,7 +2393,7 @@ mod imp {
                                         .create(true)
                                         .truncate(true)
                                         .open(&part)?;
-                                    write_at_win(&f, 0, &data)?;
+                                    write_at_win(&f, 0, &fdata)?;
                                     set_file_mtime_fd(&f, mtime_ms);
                                 }
                                 fs::rename(&part, &abs)?;
@@ -2025,6 +2409,17 @@ mod imp {
                     self.skip_chunk = false;
                 }
             }
+
+            if owns_buf {
+                let mut taken = owned_buf.unwrap();
+                if cursor >= total_len {
+                    taken.clear();
+                    self.pos = 0;
+                } else {
+                    self.pos = cursor;
+                }
+                self.buf = taken;
+            }
             Ok(())
         }
     }
@@ -2038,11 +2433,17 @@ mod imp {
         let is_tty = io::stderr().is_terminal();
         let handle = thread::spawn(move || {
             let mut printed = false;
+            let mut ticks = 0u32;
             while !stop_c.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(50));
                 if stop_c.load(Ordering::Relaxed) {
                     break;
                 }
+                ticks += 1;
+                if ticks < 10 {
+                    continue;
+                }
+                ticks = 0;
                 let snap = stats.snapshot();
                 let ch_summary: Vec<String> = snap
                     .channels
@@ -2156,6 +2557,8 @@ mod imp {
             token,
             None,
             None,
+            false,
+            None,
         )
     }
 
@@ -2220,6 +2623,8 @@ mod imp {
         token: &str,
         stats_slot: Option<Arc<Mutex<Option<Arc<TransferStats>>>>>,
         cancel: Option<Arc<AtomicBool>>,
+        overwrite: bool,
+        skipped_counter: Option<Arc<AtomicU64>>,
     ) -> Result<(), String> {
         let is_cancelled = || {
             cancel
@@ -2230,20 +2635,76 @@ mod imp {
         if is_cancelled() {
             return Err("transfer cancelled".into());
         }
-        let (usb, peer_max, has_dack) =
-            open_with_retry().map_err(|e| format!("WinUSB ADB open failed: {e}"))?;
-        eprintln!(
-            "WinUSB ADB connected (peer_max={peer_max}, delayed_ack={has_dack}, usb_streams={usb_streams})"
-        );
+        // Reuse the cached WinUSB handle so starting a transfer doesn't drop/reopen USB
+        // or trigger composite MTP disconnects on the phone.
+        let cached = usb_session_cache().lock().unwrap().take();
+        let (mut usb, mut reader, mut peer_max, mut has_dack, mut rbuf, reused_cached, mut ctrl_local, mut next_local_id) =
+            match cached {
+                Some(mut sess) => {
+                    sess.close_ctrl_stream();
+                    let cl = sess.alloc_local_id_block(1 + usb_streams as u32);
+                    let nl = sess.next_local_id;
+                    (
+                        sess.usb,
+                        sess.reader,
+                        sess.peer_max,
+                        sess.has_dack,
+                        Vec::with_capacity(1024 * 1024 + 4096),
+                        true,
+                        cl,
+                        nl,
+                    )
+                }
+                None => {
+                    let (u, pm, hd) =
+                        open_with_retry().map_err(|e| format!("WinUSB ADB open failed: {e}"))?;
+                    eprintln!(
+                        "WinUSB ADB connected (peer_max={pm}, delayed_ack={hd}, usb_streams={usb_streams})"
+                    );
+                    let r = ExactUsbReader::new(Arc::clone(&u));
+                    let cl = 300u32;
+                    let nl = cl + 1 + usb_streams as u32;
+                    (u, r, pm, hd, Vec::with_capacity(1024 * 1024 + 4096), false, cl, nl)
+                }
+            };
 
-        let mut reader = ExactUsbReader::new(Arc::clone(&usb));
-        let mut rbuf = Vec::with_capacity(1024 * 1024 + 4096);
-
-        // 1. Open HFX2 control channel directly over WinUSB ADB
-        let ctrl_local: u32 = 100;
-        let (ctrl_remote, _) =
-            open_winusb_tcp_stream(&usb, &mut reader, &mut rbuf, ctrl_local, port, has_dack, peer_max)
-                .map_err(|e| format!("WinUSB ctrl open failed: {e}"))?;
+        // 1. Open HFX2 control channel directly over WinUSB ADB using unique local stream IDs
+        //    (avoids stale delayed A_CLSE replies from a previous transfer closing the new stream).
+        let ctrl_remote = match open_winusb_tcp_stream(
+            &usb,
+            &mut reader,
+            &mut rbuf,
+            ctrl_local,
+            port,
+            has_dack,
+            peer_max,
+        ) {
+            Ok((rid, _)) => rid,
+            Err(e) if reused_cached => {
+                // CRITICAL: Drop old `reader` and `usb` BEFORE calling `open_with_retry()`,
+                // otherwise our own exclusive CreateFileW(share_mode=0) handle fails with err=5!
+                drop(reader);
+                drop(usb);
+                let (u, pm, hd) =
+                    open_with_retry().map_err(|e2| format!("WinUSB ADB open failed: {e2}"))?;
+                eprintln!(
+                    "WinUSB ADB reconnected (peer_max={pm}, delayed_ack={hd}, usb_streams={usb_streams})"
+                );
+                let mut r = ExactUsbReader::new(Arc::clone(&u));
+                ctrl_local = 300;
+                next_local_id = ctrl_local + 1 + usb_streams as u32;
+                let (rid, _) =
+                    open_winusb_tcp_stream(&u, &mut r, &mut rbuf, ctrl_local, port, hd, pm)
+                        .map_err(|e2| format!("WinUSB ctrl open failed (prev={e}): {e2}"))?;
+                usb = u;
+                reader = r;
+                peer_max = pm;
+                has_dack = hd;
+                rid
+            }
+            Err(e) => return Err(format!("WinUSB ctrl open failed: {e}")),
+        };
+        let data_local_base = ctrl_local + 1;
 
         let hello = ClientHello {
             version: PROTOCOL_VERSION,
@@ -2284,7 +2745,7 @@ mod imp {
         let mut usb_budgets = Vec::with_capacity(usb_streams);
         let mut labels = Vec::with_capacity(usb_streams + wifi_addrs.len() * wifi_streams);
         for s in 0..usb_streams {
-            let lid = 101 + s as u32;
+            let lid = data_local_base + s as u32;
             let (rid, mut budget) = open_winusb_tcp_stream(
                 &usb,
                 &mut reader,
@@ -2334,7 +2795,7 @@ mod imp {
         let mut post_ctrl_acc = Vec::new();
         let mut resume_map = ResumeMap::new();
         if is_push {
-            if (server_hello.caps & CAP_RESUME) != 0 {
+            if !overwrite && (server_hello.caps & CAP_RESUME) != 0 {
                 let src_paths: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
                 let candidates = collect_resume_candidates(&src_paths, MAX_RESUME_CANDIDATES);
                 if !candidates.is_empty() {
@@ -2360,9 +2821,19 @@ mod imp {
                                 )
                             {
                                 if let Ok(states) = decode_resume_resp(&resp_payload) {
+                                    let mut skipped_n = 0u64;
                                     for (cand, st) in candidates.into_iter().zip(states.into_iter())
                                     {
+                                        if matches!(
+                                            st,
+                                            hybridfilexfer_core::resume::FileResumeState::Complete
+                                        ) {
+                                            skipped_n += 1;
+                                        }
                                         resume_map.insert(cand.rel_path, st);
+                                    }
+                                    if let Some(c) = &skipped_counter {
+                                        c.fetch_add(skipped_n, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -2406,7 +2877,27 @@ mod imp {
                     ControlOp::ResumeQuery => {
                         let (_dir, candidates) =
                             decode_resume_query(&payload).map_err(|e| e.to_string())?;
-                        let states = inspect_resume_states(&dest_root, &candidates);
+                        let states = if overwrite {
+                            vec![
+                                hybridfilexfer_core::resume::FileResumeState::None;
+                                candidates.len()
+                            ]
+                        } else {
+                            let st = inspect_resume_states(&dest_root, &candidates);
+                            if let Some(c) = &skipped_counter {
+                                let n = st
+                                    .iter()
+                                    .filter(|s| {
+                                        matches!(
+                                            s,
+                                            hybridfilexfer_core::resume::FileResumeState::Complete
+                                        )
+                                    })
+                                    .count() as u64;
+                                c.fetch_add(n, Ordering::Relaxed);
+                            }
+                            st
+                        };
                         let resp = encode_resume_resp(&states).map_err(|e| e.to_string())?;
                         send_winusb_ctrl_frame(
                             &usb,
@@ -2436,13 +2927,16 @@ mod imp {
         }
         let (stop_rep, reporter) = spawn_progress_reporter(Arc::clone(&stats));
 
+        let reader_return: Arc<Mutex<Option<ExactUsbReader>>> = Arc::new(Mutex::new(None));
         let res = if is_push {
             run_winusb_push(
                 Arc::clone(&usb),
                 reader,
+                Arc::clone(&reader_return),
                 peer_max,
                 has_dack,
                 ctrl_local,
+                data_local_base,
                 &usb_remote_ids,
                 &mut usb_budgets,
                 wifi_chans,
@@ -2456,8 +2950,10 @@ mod imp {
             run_winusb_pull_decoupled(
                 Arc::clone(&usb),
                 reader,
+                Arc::clone(&reader_return),
                 has_dack,
                 ctrl_local,
+                data_local_base,
                 ctrl_remote,
                 &usb_remote_ids,
                 wifi_chans,
@@ -2474,13 +2970,40 @@ mod imp {
 
         if !is_cancelled() {
             for s in 0..usb_streams {
-                let _ = usb.send_msg(A_CLSE, 101 + s as u32, usb_remote_ids[s], &[]);
+                let _ = usb.send_msg(A_CLSE, data_local_base + s as u32, usb_remote_ids[s], &[]);
             }
             let _ = usb.send_msg(A_CLSE, ctrl_local, ctrl_remote, &[]);
         } else {
-            usb.set_pipe_timeouts(1_000, 1_000);
             let _ = usb.send_msg(A_CLSE, ctrl_local, ctrl_remote, &[]);
+            // Keep healthy WinUSB handle cached on clean cancel so cancelling doesn't
+            // force a USB reconnect or composite MTP popup on the phone.
+            if let Some(r) = reader_return.lock().unwrap().take() {
+                *usb_session_cache().lock().unwrap() = Some(CachedUsbSession {
+                    usb: Arc::clone(&usb),
+                    reader: r,
+                    rbuf: Vec::with_capacity(64 * 1024),
+                    peer_max,
+                    has_dack,
+                    next_local_id,
+                    ctrl_stream: None,
+                });
+            }
             return Err("transfer cancelled".into());
+        }
+
+        // Return healthy WinUSB handle to cache even on local/app errors (e.g. disk full,
+        // checksum mismatch, remote error) — `reader_return` is only populated when WinUSB
+        // itself exited without a USB disconnect error.
+        if let Some(r) = reader_return.lock().unwrap().take() {
+            *usb_session_cache().lock().unwrap() = Some(CachedUsbSession {
+                usb: Arc::clone(&usb),
+                reader: r,
+                rbuf: Vec::with_capacity(64 * 1024),
+                peer_max,
+                has_dack,
+                next_local_id,
+                ctrl_stream: None,
+            });
         }
 
         res.map_err(|e| format!("transfer failed: {e}"))?;
@@ -2493,14 +3016,14 @@ mod imp {
 
     enum RxPacket {
         Data { stream_idx: usize, buf: Vec<u8> },
-        StreamClosed { stream_idx: usize },
+        StreamClosed,
     }
 
     /// Decoupled PULL engine:
-    /// - Dedicated USB RX thread ONLY pulls A_WRTE packets from WinUSB and sends ACKs immediately
-    ///   (never blocked by disk write latency!).
-    /// - Dedicated disk writer thread parses HFX2 frames and performs `seek_write`, recycling
-    ///   1 MiB buffers back to the USB RX thread via a zero-alloc pool channel.
+    /// - `PipelinedUsbRx` keeps an 8-slot `OVERLAPPED` async bulk-IN ring queued in xHCI,
+    ///   sending ACKs immediately without stalling on disk I/O.
+    /// - One writer thread per WinUSB stream parses HFX2 frames with zero-copy fast path,
+    ///   computes `ChunkHasher32`, and writes to disk in parallel using a shared recycled buffer pool.
     /// - Any WiFi TcpStream channels run concurrently in their own threads, writing into the same
     ///   SharedFileTable.
     fn spawn_cancel_watcher(
@@ -2564,9 +3087,11 @@ mod imp {
     #[allow(clippy::too_many_arguments)]
     fn run_winusb_pull_decoupled(
         usb: Arc<WinUsbAdb>,
-        mut reader: ExactUsbReader,
+        reader: ExactUsbReader,
+        reader_return: Arc<Mutex<Option<ExactUsbReader>>>,
         delayed_ack: bool,
         ctrl_local: u32,
+        data_local_base: u32,
         ctrl_remote: u32,
         usb_remote_ids: &[u32],
         wifi_chans: Vec<(String, TcpStream)>,
@@ -2583,7 +3108,7 @@ mod imp {
         let mut pull_close_streams: Vec<(u32, u32)> = usb_remote_ids
             .iter()
             .enumerate()
-            .map(|(s, &rid)| (101 + s as u32, rid))
+            .map(|(s, &rid)| (data_local_base + s as u32, rid))
             .collect();
         pull_close_streams.push((ctrl_local, ctrl_remote));
         let (watcher_done, watcher_handle) = spawn_cancel_watcher(
@@ -2594,81 +3119,169 @@ mod imp {
             Some(pull_close_streams),
         );
 
-        let (pkt_tx, pkt_rx) = mpsc::sync_channel::<RxPacket>(RX_POOL_BUFFERS);
         let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
         for _ in 0..RX_POOL_BUFFERS {
             let _ = free_tx.send(Vec::with_capacity(1024 * 1024 + 4096));
         }
 
+        // One bounded queue + dedicated writer thread per WinUSB stream so hashing & disk I/O
+        // run in parallel across all 4 USB streams instead of bottlenecking on a single thread.
+        let per_stream_depth = (RX_POOL_BUFFERS / usb_streams.max(1)).max(8);
+        let mut stream_txs = Vec::with_capacity(usb_streams);
+        let mut stream_rxs = Vec::with_capacity(usb_streams);
+        for _ in 0..usb_streams {
+            let (tx, rx) = mpsc::sync_channel::<RxPacket>(per_stream_depth);
+            stream_txs.push(tx);
+            stream_rxs.push(rx);
+        }
+
         let remote_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let remote_err_rx = Arc::clone(&remote_err);
+        let remote_done_ok = Arc::new(AtomicBool::new(false));
+        let remote_done_ok_rx = Arc::clone(&remote_done_ok);
         let usb_rx = Arc::clone(&usb);
         let usb_remote_copy = usb_remote_ids.to_vec();
         let cancel_rx = cancel.clone();
 
-        // Thread 1: Pure WinUSB RX reader (zero disk I/O!)
+        // Thread 1: Pipelined OVERLAPPED WinUSB RX reader (zero disk I/O!)
         let free_tx_rx = free_tx.clone();
         let rx_handle = thread::Builder::new()
             .name("hfx-winusb-rx".into())
             .spawn(move || -> io::Result<()> {
                 let free_tx = free_tx_rx;
+                let mut async_rx = PipelinedUsbRx::new(Arc::clone(&usb_rx))?;
                 let mut unacked = vec![0u32; usb_streams];
                 let mut closed = vec![false; usb_streams];
                 let mut closed_cnt = 0usize;
                 let mut ctrl_acc = Vec::new();
+                let mut rx_err: Option<io::Error> = None;
+                let mut cancel_deadline: Option<Instant> = None;
+                let mut done_deadline: Option<Instant> = None;
+
                 while closed_cnt < usb_streams {
-                    if cancel_rx
+                    let cancelling = cancel_rx
                         .as_deref()
                         .map(|f| f.load(Ordering::Relaxed))
-                        .unwrap_or(false)
-                    {
-                        break;
+                        .unwrap_or(false);
+                    if cancelling {
+                        let dl = *cancel_deadline
+                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(1_500));
+                        if Instant::now() >= dl {
+                            break;
+                        }
+                    }
+                    if let Some(dl) = done_deadline {
+                        if Instant::now() >= dl {
+                            break;
+                        }
                     }
                     let mut buf = free_rx
                         .recv()
                         .unwrap_or_else(|_| Vec::with_capacity(1024 * 1024 + 4096));
-                    let (cmd, arg0, arg1, len) = match reader.read_msg(&mut buf) {
+                    let stop_check = || {
+                        if let Some(dl) = done_deadline {
+                            if Instant::now() >= dl {
+                                return true;
+                            }
+                        }
+                        if cancel_rx
+                            .as_deref()
+                            .map(|f| f.load(Ordering::Relaxed))
+                            .unwrap_or(false)
+                        {
+                            if let Some(dl) = cancel_deadline {
+                                if Instant::now() >= dl {
+                                    return true;
+                                }
+                            } else {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    let (cmd, arg0, arg1, len) = match async_rx.read_msg(&mut buf, stop_check) {
                         Ok(v) => v,
-                        Err(e) => {
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            let _ = free_tx.send(buf);
+                            if let Some(dl) = done_deadline {
+                                if Instant::now() >= dl {
+                                    break;
+                                }
+                            }
                             if cancel_rx
                                 .as_deref()
                                 .map(|f| f.load(Ordering::Relaxed))
                                 .unwrap_or(false)
                             {
-                                break;
+                                let dl = *cancel_deadline.get_or_insert_with(|| {
+                                    Instant::now() + Duration::from_millis(1_500)
+                                });
+                                if Instant::now() >= dl {
+                                    break;
+                                }
                             }
-                            return Err(e);
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = free_tx.send(buf);
+                            let now_cancelling = cancel_rx
+                                .as_deref()
+                                .map(|f| f.load(Ordering::Relaxed))
+                                .unwrap_or(false);
+                            if !now_cancelling && done_deadline.is_none() {
+                                rx_err = Some(e);
+                            }
+                            break;
                         }
                     };
                     match cmd {
                         A_WRTE if arg1 == ctrl_local => {
-                            if delayed_ack {
-                                let _ = usb_rx.send_msg(
-                                    A_OKAY,
-                                    ctrl_local,
-                                    arg0,
-                                    &(len as u32).to_le_bytes(),
-                                );
-                            } else {
-                                let _ = usb_rx.send_msg(A_OKAY, ctrl_local, ctrl_remote, &[]);
-                            }
-                            ctrl_acc.extend_from_slice(&buf[..len]);
-                            if ctrl_acc.len() >= 5 && ctrl_acc[0] == ControlOp::TransferDone as u8 {
-                                let plen = u32::from_le_bytes(
-                                    ctrl_acc[1..5].try_into().unwrap(),
-                                ) as usize;
-                                if ctrl_acc.len() >= 5 + plen {
-                                    if let Ok((_b, _ms, Some(err))) =
-                                        decode_transfer_done(&ctrl_acc[5..5 + plen])
-                                    {
-                                        *remote_err_rx.lock().unwrap() = Some(err);
+                            if !cancelling {
+                                if delayed_ack {
+                                    let _ = usb_rx.send_msg(
+                                        A_OKAY,
+                                        ctrl_local,
+                                        arg0,
+                                        &(len as u32).to_le_bytes(),
+                                    );
+                                } else {
+                                    let _ = usb_rx.send_msg(A_OKAY, ctrl_local, ctrl_remote, &[]);
+                                }
+                                ctrl_acc.extend_from_slice(&buf[..len]);
+                                if ctrl_acc.len() >= 5
+                                    && ctrl_acc[0] == ControlOp::TransferDone as u8
+                                {
+                                    let plen = u32::from_le_bytes(
+                                        ctrl_acc[1..5].try_into().unwrap(),
+                                    ) as usize;
+                                    if ctrl_acc.len() >= 5 + plen {
+                                        match decode_transfer_done(&ctrl_acc[5..5 + plen]) {
+                                            Ok((_b, _ms, Some(err))) => {
+                                                *remote_err_rx.lock().unwrap() = Some(err);
+                                            }
+                                            Ok((_b, _ms, None)) => {
+                                                remote_done_ok_rx.store(true, Ordering::Release);
+                                            }
+                                            Err(_) => {}
+                                        }
+                                        // Allow up to 500ms for remaining A_CLSE replies, then exit
+                                        // instead of hanging forever if a stream was already skipped.
+                                        done_deadline.get_or_insert_with(|| {
+                                            Instant::now() + Duration::from_millis(500)
+                                        });
                                     }
                                 }
                             }
                             let _ = free_tx.send(buf);
                         }
-                        A_WRTE if arg1 >= 101 && (arg1 - 101) < usb_streams as u32 => {
-                            let s = (arg1 - 101) as usize;
+                        A_WRTE if arg1 >= data_local_base && (arg1 - data_local_base) < usb_streams as u32 => {
+                            if cancelling {
+                                // Discard in-flight data while draining A_CLSE replies so we can
+                                // reuse the exact same WinUSB handle without reconnecting USB/MTP.
+                                let _ = free_tx.send(buf);
+                                continue;
+                            }
+                            let s = (arg1 - data_local_base) as usize;
                             // ACK IMMEDIATELY so phone adbd/sendfile never stalls on PC disk I/O!
                             if !delayed_ack {
                                 let _ = usb_rx.send_msg(A_OKAY, arg1, arg0, &[]);
@@ -2684,7 +3297,7 @@ mod imp {
                                     unacked[s] = 0;
                                 }
                             }
-                            if pkt_tx
+                            if stream_txs[s]
                                 .send(RxPacket::Data {
                                     stream_idx: s,
                                     buf,
@@ -2694,12 +3307,12 @@ mod imp {
                                 break;
                             }
                         }
-                        A_CLSE if arg1 >= 101 && (arg1 - 101) < usb_streams as u32 => {
-                            let s = (arg1 - 101) as usize;
+                        A_CLSE if arg1 >= data_local_base && (arg1 - data_local_base) < usb_streams as u32 => {
+                            let s = (arg1 - data_local_base) as usize;
                             if !closed[s] {
                                 closed[s] = true;
                                 closed_cnt += 1;
-                                let _ = pkt_tx.send(RxPacket::StreamClosed { stream_idx: s });
+                                let _ = stream_txs[s].send(RxPacket::StreamClosed);
                             }
                             let _ = free_tx.send(buf);
                         }
@@ -2708,68 +3321,88 @@ mod imp {
                         }
                     }
                 }
-                for (s, &rid) in usb_remote_copy.iter().enumerate() {
-                    if delayed_ack && unacked[s] > 0 {
-                        let _ = usb_rx.send_msg(
-                            A_OKAY,
-                            101 + s as u32,
-                            rid,
-                            &unacked[s].to_le_bytes(),
-                        );
+                if !cancel_rx
+                    .as_deref()
+                    .map(|f| f.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+                {
+                    for (s, &rid) in usb_remote_copy.iter().enumerate() {
+                        if delayed_ack && unacked[s] > 0 {
+                            let _ = usb_rx.send_msg(
+                                A_OKAY,
+                                data_local_base + s as u32,
+                                rid,
+                                &unacked[s].to_le_bytes(),
+                            );
+                        }
                     }
                 }
-                Ok(())
+                // Cancel & reap pre-posted host-side OVERLAPPED reads cleanly before returning.
+                async_rx.shutdown();
+                drop(stream_txs);
+                // Keep the healthy WinUSB handle cached even on cancel as long as USB itself
+                // did not encounter a real disconnect error.
+                if rx_err.is_none() {
+                    *reader_return.lock().unwrap() = Some(reader);
+                }
+                match rx_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             })
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-        // Thread 2: Dedicated disk writer for WinUSB streams
+        // Threads 2..(2+usb_streams): Parallel per-stream disk writer + checksum workers
         let clean_eos_count = Arc::new(AtomicUsize::new(0));
-        let clean_eos_writer = Arc::clone(&clean_eos_count);
-        let table_usb = Arc::clone(&table);
-        let stats_usb = Arc::clone(&stats);
-        let free_tx_writer = free_tx;
-        let cancel_writer = cancel.clone();
-        let writer_handle = thread::Builder::new()
-            .name("hfx-winusb-writer".into())
-            .spawn(move || -> io::Result<()> {
-                let mut parsers: Vec<HfxStreamParser> =
-                    (0..usb_streams).map(|_| HfxStreamParser::new()).collect();
-                let mut stream_dead = vec![false; usb_streams];
-                while let Ok(pkt) = pkt_rx.recv() {
-                    if cancel_writer
-                        .as_deref()
-                        .map(|f| f.load(Ordering::Relaxed))
-                        .unwrap_or(false)
-                    {
-                        break;
-                    }
-                    match pkt {
-                        RxPacket::Data { stream_idx, buf } => {
-                            if !stream_dead[stream_idx] {
-                                let was_done = parsers[stream_idx].done;
-                                if let Err(e) =
-                                    parsers[stream_idx].feed(&buf, &table_usb, stream_idx, &stats_usb)
-                                {
-                                    // Fatal disk / checksum error aborts writer.
-                                    let _ = free_tx_writer.send(buf);
-                                    return Err(e);
+        let mut writer_handles = Vec::with_capacity(usb_streams);
+        for (s_idx, s_rx) in stream_rxs.into_iter().enumerate() {
+            let clean_eos_writer = Arc::clone(&clean_eos_count);
+            let table_usb = Arc::clone(&table);
+            let stats_usb = Arc::clone(&stats);
+            let free_tx_writer = free_tx.clone();
+            let cancel_writer = cancel.clone();
+            let wh = thread::Builder::new()
+                .name(format!("hfx-winusb-w{s_idx}"))
+                .spawn(move || -> io::Result<()> {
+                    let mut parser = HfxStreamParser::new();
+                    let mut stream_dead = false;
+                    while let Ok(pkt) = s_rx.recv() {
+                        if cancel_writer
+                            .as_deref()
+                            .map(|f| f.load(Ordering::Relaxed))
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        match pkt {
+                            RxPacket::Data { stream_idx, buf } => {
+                                if !stream_dead {
+                                    let was_done = parser.done;
+                                    if let Err(e) =
+                                        parser.feed(&buf, &table_usb, stream_idx, &stats_usb)
+                                    {
+                                        let _ = free_tx_writer.send(buf);
+                                        return Err(e);
+                                    }
+                                    if !was_done && parser.done {
+                                        clean_eos_writer.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
-                                if !was_done && parsers[stream_idx].done {
-                                    clean_eos_writer.fetch_add(1, Ordering::Relaxed);
+                                let _ = free_tx_writer.send(buf);
+                            }
+                            RxPacket::StreamClosed => {
+                                if !parser.done {
+                                    stream_dead = true;
                                 }
                             }
-                            let _ = free_tx_writer.send(buf);
-                        }
-                        RxPacket::StreamClosed { stream_idx } => {
-                            if !parsers[stream_idx].done {
-                                stream_dead[stream_idx] = true;
-                            }
                         }
                     }
-                }
-                Ok(())
-            })
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                    Ok(())
+                })
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            writer_handles.push(wh);
+        }
+        drop(free_tx);
 
         // Thread 3..N: Parallel WiFi TCP receiver threads sharing the same SharedFileTable
         let mut wifi_handles = Vec::with_capacity(wifi_chans.len());
@@ -2779,6 +3412,7 @@ mod imp {
             let st = Arc::clone(&stats);
             let c_wifi = cancel.clone();
             let clean_eos_wifi = Arc::clone(&clean_eos_count);
+            let done_ok_wifi = Arc::clone(&remote_done_ok);
             let h = thread::spawn(move || -> (Option<io::Error>, bool) {
                 configure_data_timeouts(&stream);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -2804,6 +3438,11 @@ mod imp {
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
+                            if done_ok_wifi.load(Ordering::Acquire)
+                                && idle_since.elapsed() >= Duration::from_millis(500)
+                            {
+                                break;
+                            }
                             if idle_since.elapsed() >= Duration::from_secs(20) {
                                 tbl.flush_all_meta();
                                 eprintln!(
@@ -2844,7 +3483,14 @@ mod imp {
         }
 
         let rx_res = rx_handle.join().unwrap();
-        let w_res = writer_handle.join().unwrap();
+        let mut w_res: io::Result<()> = Ok(());
+        for wh in writer_handles {
+            if let Ok(Err(e)) = wh.join() {
+                if w_res.is_ok() {
+                    w_res = Err(e);
+                }
+            }
+        }
         let mut wifi_disconnect_err: Option<io::Error> = None;
         let mut wifi_fatal_err: Option<io::Error> = None;
         for h in wifi_handles {
@@ -2883,7 +3529,10 @@ mod imp {
             return Err(io::Error::new(io::ErrorKind::Other, format!("remote error: {msg}")));
         }
         let had_disconnect = rx_res.is_err() || wifi_disconnect_err.is_some();
-        if !table.has_incomplete_files() && clean_eos_count.load(Ordering::Relaxed) > 0 {
+        if !table.has_incomplete_files()
+            && (clean_eos_count.load(Ordering::Relaxed) > 0
+                || remote_done_ok.load(Ordering::Acquire))
+        {
             if had_disconnect {
                 eprintln!(
                     "PULL completed with failover (remaining channel(s) finished all files)"
@@ -2905,9 +3554,11 @@ mod imp {
     fn run_winusb_push(
         usb: Arc<WinUsbAdb>,
         mut reader: ExactUsbReader,
+        reader_return: Arc<Mutex<Option<ExactUsbReader>>>,
         peer_max: u32,
         delayed_ack: bool,
         ctrl_local: u32,
+        data_local_base: u32,
         usb_remote_ids: &[u32],
         usb_budgets: &mut [i64],
         wifi_chans: Vec<(String, TcpStream)>,
@@ -2951,19 +3602,21 @@ mod imp {
             .spawn(move || {
                 let mut buf = Vec::with_capacity(4096);
                 let mut ctrl_acc = Vec::new();
+                let mut keep_reader = false;
                 loop {
                     if cancel_ack
                         .as_deref()
                         .map(|f| f.load(Ordering::Relaxed))
                         .unwrap_or(false)
                     {
+                        keep_reader = true;
                         break;
                     }
                     match reader.read_msg(&mut buf) {
                         Ok((A_OKAY, _arg0, arg1, len))
-                            if arg1 >= 101 && (arg1 - 101) < usb_streams as u32 =>
+                            if arg1 >= data_local_base && (arg1 - data_local_base) < usb_streams as u32 =>
                         {
-                            let s = (arg1 - 101) as usize;
+                            let s = (arg1 - data_local_base) as usize;
                             let add = if delayed_ack && len == 4 {
                                 u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64
                             } else {
@@ -3002,18 +3655,32 @@ mod imp {
                                         }
                                     }
                                     let _ = ack_tx.send((usize::MAX, 0));
+                                    keep_reader = true;
                                     break;
                                 }
                             }
                         }
                         Ok((A_CLSE, _, arg1, _))
-                            if arg1 >= 101 && (arg1 - 101) < usb_streams as u32 =>
+                            if arg1 >= data_local_base && (arg1 - data_local_base) < usb_streams as u32 =>
                         {
-                            let _ = ack_tx.send(((arg1 - 101) as usize, -1));
+                            let _ = ack_tx.send(((arg1 - data_local_base) as usize, -1));
                         }
                         Ok(_) => {}
-                        Err(_) => break,
+                        Err(e) => {
+                            if cancel_ack
+                                .as_deref()
+                                .map(|f| f.load(Ordering::Relaxed))
+                                .unwrap_or(false)
+                                && e.to_string().contains("err=995")
+                            {
+                                keep_reader = true;
+                            }
+                            break;
+                        }
                     }
+                }
+                if keep_reader {
+                    *reader_return.lock().unwrap() = Some(reader);
                 }
             })
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
@@ -3518,7 +4185,7 @@ mod imp {
                     ));
                 }
                 wait_slot(&mut slots[h_idx])?;
-                let adb_hdr = encode_adb_header(A_WRTE, 101 + s as u32, remote_ids[s], want_len);
+                let adb_hdr = encode_adb_header(A_WRTE, data_local_base + s as u32, remote_ids[s], want_len);
                 slots[h_idx].buf[..24].copy_from_slice(&adb_hdr);
                 submit_slot(&mut slots[h_idx], 24)?;
                 submit_slot(&mut slots[p_idx], want_len)?;
@@ -3576,7 +4243,7 @@ mod imp {
                     let mut f = Vec::with_capacity(DATA_HEADER_SIZE + payload.len());
                     f.extend_from_slice(&hdr);
                     f.extend_from_slice(&payload);
-                    let _ = usb.send_msg(A_WRTE, 101, usb_remote_ids[0], &f)?;
+                    let _ = usb.send_msg(A_WRTE, data_local_base, usb_remote_ids[0], &f)?;
                     usb_budgets[0] -= f.len() as i64;
                     stats.total_dirs.fetch_add(dirs.len() as u64, Ordering::Relaxed);
                     queue.mark_item_done();
@@ -3596,7 +4263,7 @@ mod imp {
                         let mut f = Vec::with_capacity(DATA_HEADER_SIZE + mp.len());
                         f.extend_from_slice(&hdr);
                         f.extend_from_slice(&mp);
-                        let _ = usb.send_msg(A_WRTE, 101, usb_remote_ids[0], &f)?;
+                        let _ = usb.send_msg(A_WRTE, data_local_base, usb_remote_ids[0], &f)?;
                         usb_budgets[0] -= f.len() as i64;
                         usb_announced.insert(meta.file_id);
                     }
@@ -3671,7 +4338,7 @@ mod imp {
                         let mut f = Vec::with_capacity(DATA_HEADER_SIZE + mp.len());
                         f.extend_from_slice(&mh);
                         f.extend_from_slice(&mp);
-                        let _ = usb.send_msg(A_WRTE, 101, usb_remote_ids[0], &f)?;
+                        let _ = usb.send_msg(A_WRTE, data_local_base, usb_remote_ids[0], &f)?;
                         usb_budgets[0] -= f.len() as i64;
                         usb_announced.insert(chunk.meta.file_id);
                     }
@@ -3800,7 +4467,7 @@ mod imp {
                 let eos = DataFrameHeader::new(FrameType::EndOfStream, 0, 0, 0, 0, 0).encode();
                 let mut eos_ok = true;
                 for (s, &rid) in usb_remote_ids.iter().enumerate() {
-                    if usb.send_msg(A_WRTE, 101 + s as u32, rid, &eos).is_err() {
+                    if usb.send_msg(A_WRTE, data_local_base + s as u32, rid, &eos).is_err() {
                         eos_ok = false;
                     }
                 }
@@ -3819,7 +4486,7 @@ mod imp {
                 let _ = wait_slot(s);
             }
             for (s, &rid) in usb_remote_ids.iter().enumerate() {
-                let _ = usb.send_msg(A_CLSE, 101 + s as u32, rid, &[]);
+                let _ = usb.send_msg(A_CLSE, data_local_base + s as u32, rid, &[]);
             }
             // Wake ack_handle (host-side read only; never corrupts host->device framing).
             usb.abort_pipe_in();
