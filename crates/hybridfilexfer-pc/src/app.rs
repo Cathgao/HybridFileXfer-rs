@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-#[cfg(not(windows))]
-use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hybridfilexfer_core::protocol::{
     read_ctrl_frame, write_ctrl_frame, ChecksumMode, ControlOp, FileEntry, ServerHello,
@@ -35,6 +33,9 @@ use crate::{
 
 const MAX_HISTORY_JOBS: usize = 50;
 const SPEED_WINDOW_MS: u64 = 60_000;
+const RATE_SMOOTH_WINDOW_MS: u64 = 1_500;
+const STARTUP_WARMUP_MS: u64 = 1_000;
+const MIN_FIRST_WINDOW_MS: u64 = 650;
 const MAX_SPEED_SAMPLES: usize = 320;
 
 #[derive(Debug, Clone)]
@@ -261,6 +262,18 @@ pub fn list_local_roots() -> Vec<String> {
     roots
 }
 
+/// Strips Windows verbatim prefixes (`\\?\` / `\\?\UNC\`) produced by `fs::canonicalize()`
+/// so paths display and copy as standard Windows paths (e.g. `G:\`, `\\server\share\dir`).
+pub fn format_display_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 pub fn list_local_dir_resolved(raw_path: &str) -> Result<(String, Option<String>, Vec<FileEntry>), String> {
     let target = if raw_path.trim().is_empty() {
         default_home_dir()
@@ -268,11 +281,12 @@ pub fn list_local_dir_resolved(raw_path: &str) -> Result<(String, Option<String>
         PathBuf::from(raw_path)
     };
     let canonical = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-    let entries = list_local_dir(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
+    let display = format_display_path(&canonical.to_string_lossy());
+    let entries = list_local_dir(&canonical).map_err(|e| format!("{display}: {e}"))?;
     let parent = canonical
         .parent()
-        .map(|p| p.to_string_lossy().into_owned());
-    Ok((canonical.to_string_lossy().into_owned(), parent, entries))
+        .map(|p| format_display_path(&p.to_string_lossy()));
+    Ok((display, parent, entries))
 }
 
 pub fn mkdir_local(path: &str) -> Result<(), String> {
@@ -500,6 +514,7 @@ pub struct SpeedSample {
 #[derive(Debug, Clone)]
 pub struct TransferJobRecord {
     pub id: u64,
+    pub batch_id: u64,
     pub direction: TransferDirection,
     pub state: TransferState,
     pub sources: Vec<String>,
@@ -515,6 +530,7 @@ pub struct TransferJobRecord {
     pub checksum_mode: String,
     pub channels: Vec<(String, u64, u64, u64)>, // (label, bytes, ema_bps, chunks)
     pub speed_history: VecDeque<SpeedSample>,
+    raw_samples: VecDeque<(u64, u64, Vec<(String, u64)>)>, // (elapsed_ms, total_bytes, per_ch_bytes)
     pub error: Option<String>,
 }
 
@@ -523,8 +539,9 @@ impl TransferJobRecord {
         let mut s = String::with_capacity(512);
         let _ = write!(
             s,
-            "{{\"id\":{},\"direction\":{},\"state\":{},\"dest\":{},\"started_unix_ms\":{},\"elapsed_ms\":{},\"total_bytes\":{},\"total_files\":{},\"total_dirs\":{},\"avg_bps\":{},\"instant_bps\":{},\"usb_mode\":{},\"checksum_mode\":{},\"error\":{},\"sources\":[",
+            "{{\"id\":{},\"batch_id\":{},\"direction\":{},\"state\":{},\"dest\":{},\"started_unix_ms\":{},\"elapsed_ms\":{},\"total_bytes\":{},\"total_files\":{},\"total_dirs\":{},\"avg_bps\":{},\"instant_bps\":{},\"usb_mode\":{},\"checksum_mode\":{},\"error\":{},\"sources\":[",
             self.id,
+            self.batch_id,
             escape_str(self.direction.as_str()),
             escape_str(self.state.as_str()),
             escape_str(&self.dest),
@@ -595,6 +612,9 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub discovered_wifi: Mutex<Vec<String>>,
     next_job_id: AtomicU64,
+    next_batch_id: AtomicU64,
+    chart_clock: Instant,
+    chart_history: Mutex<VecDeque<SpeedSample>>,
     active: Mutex<Option<ActiveHandle>>,
     jobs: Mutex<VecDeque<TransferJobRecord>>,
 }
@@ -605,6 +625,9 @@ impl AppState {
             config: Mutex::new(AppConfig::load()),
             discovered_wifi: Mutex::new(Vec::new()),
             next_job_id: AtomicU64::new(1),
+            next_batch_id: AtomicU64::new(1),
+            chart_clock: Instant::now(),
+            chart_history: Mutex::new(VecDeque::new()),
             active: Mutex::new(None),
             jobs: Mutex::new(VecDeque::new()),
         })
@@ -670,14 +693,51 @@ impl AppState {
             .map(|h| (h.job_id, h.stats.lock().unwrap().clone()));
         if let Some((job_id, Some(stats))) = active_stats {
             let snap = stats.snapshot();
-            let mut jobs = self.jobs.lock().unwrap();
-            if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
-                apply_snapshot_to_job(j, &snap, true);
+            let sample = {
+                let mut jobs = self.jobs.lock().unwrap();
+                jobs.iter_mut()
+                    .find(|j| j.id == job_id)
+                    .and_then(|j| apply_snapshot_to_job(j, &snap, true))
+            };
+            if let Some(mut s) = sample {
+                let global_t = self.chart_clock.elapsed().as_millis() as u64;
+                s.elapsed_ms = global_t;
+                let mut hist = self.chart_history.lock().unwrap();
+                hist.push_back(s);
+                while let Some(front) = hist.front() {
+                    if global_t.saturating_sub(front.elapsed_ms) > SPEED_WINDOW_MS {
+                        hist.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                while hist.len() > MAX_SPEED_SAMPLES {
+                    hist.pop_front();
+                }
             }
         }
         let jobs = self.jobs.lock().unwrap();
+        let chart = self.chart_history.lock().unwrap();
         let mut out = String::with_capacity(1024);
-        let _ = write!(out, "{{\"config\":{},\"jobs\":[", cfg.to_json());
+        let _ = write!(out, "{{\"config\":{},\"chart_history\":[", cfg.to_json());
+        for (i, sample) in chart.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"t\":{},\"bps\":{},\"ch\":[",
+                sample.elapsed_ms, sample.total_bps
+            );
+            for (j, (label, bps)) in sample.channels.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "[{},{}]", escape_str(label), bps);
+            }
+            out.push_str("]}");
+        }
+        out.push_str("],\"jobs\":[");
         for (i, j) in jobs.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -720,6 +780,7 @@ impl AppState {
         // display each file individually with its own size, speed, duration, and status.
         let cancel = Arc::new(AtomicBool::new(false));
         let stats_slot = Arc::new(Mutex::new(None));
+        let batch_id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
         let mut batch: Vec<(u64, String)> = Vec::with_capacity(sources.len());
         {
             let mut jobs = self.jobs.lock().unwrap();
@@ -727,6 +788,7 @@ impl AppState {
                 let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
                 let record = TransferJobRecord {
                     id: job_id,
+                    batch_id,
                     direction,
                     state: if idx == 0 {
                         TransferState::Connecting
@@ -746,6 +808,7 @@ impl AppState {
                     checksum_mode: cfg.checksum_mode.clone(),
                     channels: Vec::new(),
                     speed_history: VecDeque::new(),
+                    raw_samples: VecDeque::new(),
                     error: None,
                 };
                 jobs.push_front(record);
@@ -833,42 +896,99 @@ impl AppState {
     }
 }
 
-fn apply_snapshot_to_job(j: &mut TransferJobRecord, snap: &TransferSnapshot, record_sample: bool) {
+fn apply_snapshot_to_job(
+    j: &mut TransferJobRecord,
+    snap: &TransferSnapshot,
+    record_sample: bool,
+) -> Option<SpeedSample> {
     let now_ms = snap.elapsed.as_millis() as u64;
     let dt_ms = now_ms.saturating_sub(j.elapsed_ms);
 
-    // Compute true wall-clock delta throughput per channel and total so async pipelined
-    // virtual streams (e.g. WinUSB round-robin across 4 streams) never double-count bandwidth.
+    // Compute true wall-clock throughput over a rolling window (RATE_SMOOTH_WINDOW_MS)
+    // using cumulative byte counters so async pipelined virtual streams never double-count
+    // and large WiFi/USB chunks finishing slightly outside a poll tick don't cause 0 B/s sawtooths.
     let should_sample = record_sample && j.state == TransferState::Transferring && dt_ms >= 200;
     if should_sample {
-        let total_delta = snap.total_bytes.saturating_sub(j.total_bytes);
-        let total_bps = ((total_delta as u128 * 1000) / dt_ms as u128) as u64;
-        let mut ch_samples = Vec::with_capacity(snap.channels.len());
-        let mut new_channels = Vec::with_capacity(snap.channels.len());
-        for c in &snap.channels {
-            let prev_bytes = j
-                .channels
-                .iter()
-                .find(|(lbl, _, _, _)| lbl == &c.label)
-                .map(|(_, b, _, _)| *b)
-                .unwrap_or(0);
-            let ch_delta = c.bytes.saturating_sub(prev_bytes);
-            let ch_bps = ((ch_delta as u128 * 1000) / dt_ms as u128) as u64;
-            ch_samples.push((c.label.clone(), ch_bps));
-            new_channels.push((c.label.clone(), c.bytes, ch_bps, c.chunks));
-        }
-        j.instant_bps = total_bps;
-        j.channels = new_channels;
         j.elapsed_ms = now_ms;
         j.total_bytes = snap.total_bytes;
         j.total_files = snap.total_files;
         j.total_dirs = snap.total_dirs;
         j.avg_bps = snap.avg_bps;
-        j.speed_history.push_back(SpeedSample {
+
+        // Discard polls from the initial kernel TX ring / TCP send-buffer fill phase
+        // (up to STARTUP_WARMUP_MS) so our baseline anchor is taken only once all buffers
+        // are full and flowing at steady physical wire speed.
+        if now_ms < STARTUP_WARMUP_MS {
+            j.channels = snap
+                .channels
+                .iter()
+                .map(|c| (c.label.clone(), c.bytes, 0, c.chunks))
+                .collect();
+            return None;
+        }
+
+        let cur_ch_bytes: Vec<(String, u64)> = snap
+            .channels
+            .iter()
+            .map(|c| (c.label.clone(), c.bytes))
+            .collect();
+        j.raw_samples
+            .push_back((now_ms, snap.total_bytes, cur_ch_bytes));
+        // Keep one sample at or just before `now_ms - RATE_SMOOTH_WINDOW_MS` as the window anchor.
+        while j.raw_samples.len() > 2 {
+            let second_t = j.raw_samples[1].0;
+            if now_ms.saturating_sub(second_t) >= RATE_SMOOTH_WINDOW_MS {
+                j.raw_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if j.raw_samples.len() < 2
+            || now_ms.saturating_sub(j.raw_samples.front().unwrap().0) < MIN_FIRST_WINDOW_MS
+        {
+            j.channels = snap
+                .channels
+                .iter()
+                .map(|c| {
+                    let prev_rate = j
+                        .channels
+                        .iter()
+                        .find(|(lbl, _, _, _)| lbl == &c.label)
+                        .map(|(_, _, r, _)| *r)
+                        .unwrap_or(0);
+                    (c.label.clone(), c.bytes, prev_rate, c.chunks)
+                })
+                .collect();
+            return None;
+        }
+
+        let front = j.raw_samples.front().unwrap();
+        let win_dt = now_ms.saturating_sub(front.0).max(1);
+        let total_delta = snap.total_bytes.saturating_sub(front.1);
+        let total_bps = ((total_delta as u128 * 1000) / win_dt as u128) as u64;
+        let mut ch_samples = Vec::with_capacity(snap.channels.len());
+        let mut new_channels = Vec::with_capacity(snap.channels.len());
+        for c in &snap.channels {
+            let prev_bytes = front
+                .2
+                .iter()
+                .find(|(lbl, _)| lbl == &c.label)
+                .map(|(_, b)| *b)
+                .unwrap_or(0);
+            let ch_delta = c.bytes.saturating_sub(prev_bytes);
+            let ch_bps = ((ch_delta as u128 * 1000) / win_dt as u128) as u64;
+            ch_samples.push((c.label.clone(), ch_bps));
+            new_channels.push((c.label.clone(), c.bytes, ch_bps, c.chunks));
+        }
+        j.instant_bps = total_bps;
+        j.channels = new_channels;
+        let sample = SpeedSample {
             elapsed_ms: now_ms,
             total_bps,
             channels: ch_samples,
-        });
+        };
+        j.speed_history.push_back(sample.clone());
         while let Some(front) = j.speed_history.front() {
             if now_ms.saturating_sub(front.elapsed_ms) > SPEED_WINDOW_MS {
                 j.speed_history.pop_front();
@@ -879,6 +999,7 @@ fn apply_snapshot_to_job(j: &mut TransferJobRecord, snap: &TransferSnapshot, rec
         while j.speed_history.len() > MAX_SPEED_SAMPLES {
             j.speed_history.pop_front();
         }
+        return Some(sample);
     } else if !record_sample {
         // Final snapshot on completion: show true per-channel average over total elapsed time.
         let denom_ms = now_ms.max(1);
@@ -902,6 +1023,7 @@ fn apply_snapshot_to_job(j: &mut TransferJobRecord, snap: &TransferSnapshot, rec
         j.total_dirs = snap.total_dirs;
         j.avg_bps = snap.avg_bps;
     }
+    None
 }
 
 fn set_job_state(state: &AppState, job_id: u64, next: TransferState) {
@@ -943,6 +1065,7 @@ fn run_transfer_job(
             checksum_mode,
             &cfg.token,
             Some(stats_slot),
+            Some(cancel),
         );
     }
 

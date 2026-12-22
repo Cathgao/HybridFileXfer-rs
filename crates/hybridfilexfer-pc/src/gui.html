@@ -185,7 +185,9 @@
 
   /* Bottom Dashboard */
   .dock {
-    height: 230px;
+    height: auto;
+    min-height: 230px;
+    max-height: 300px;
     flex-shrink: 0;
     margin: 0 14px 12px;
     background: var(--panel);
@@ -256,20 +258,63 @@
     min-width: 0;
     min-height: 0;
   }
-  canvas#speedChart {
-    width: 100%;
-    height: 115px;
+  .chart-box {
+    position: relative;
+    height: 112px;
     background: #0d1426;
     border: 1px solid var(--border);
     border-radius: 8px;
+    overflow: hidden;
+  }
+  canvas#speedChart {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .chart-label {
+    position: absolute;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1;
+    pointer-events: none;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .chart-peak { top: 6px; left: 8px; color: rgba(230,236,248,0.82); }
+  .chart-left { bottom: 5px; left: 8px; color: rgba(139,155,185,0.82); }
+  .chart-right { bottom: 5px; right: 8px; color: rgba(139,155,185,0.82); }
+  .chart-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: rgba(139,155,185,0.62);
+    pointer-events: none;
+    user-select: none;
   }
   .ch-list {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 6px;
-    overflow: auto;
-    max-height: 46px;
+    overflow-y: auto;
+    max-height: 92px;
+    scrollbar-width: thin;
+    scrollbar-color: #334155 transparent;
+  }
+  .ch-list::-webkit-scrollbar { width: 6px; }
+  .ch-list::-webkit-scrollbar-track { background: transparent; }
+  .ch-list::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+  .ch-list::-webkit-scrollbar-thumb:hover { background: #475569; }
+  .job-title {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .ch-chip {
     display: inline-flex;
@@ -425,7 +470,7 @@
   <div class="dock-body" id="livePanel">
     <div class="metrics">
       <div>
-        <div style="font-size:11.5px;color:var(--muted);margin-bottom:2px" id="jobTitle">空闲 · 选择文件开始多轨传输</div>
+        <div class="job-title" id="jobTitle">空闲 · 选择文件开始多轨传输</div>
         <div class="speed-big" id="liveSpeed">0 B/s</div>
       </div>
       <div class="meta-grid">
@@ -436,7 +481,13 @@
       </div>
     </div>
     <div class="chart-wrap">
-      <canvas id="speedChart" width="900" height="120"></canvas>
+      <div class="chart-box">
+        <canvas id="speedChart"></canvas>
+        <span class="chart-label chart-peak" id="chartPeak" style="display:none"></span>
+        <span class="chart-label chart-left">60 秒</span>
+        <span class="chart-label chart-right">0</span>
+        <span class="chart-empty" id="chartEmpty">暂无实时吞吐数据</span>
+      </div>
       <div class="ch-list" id="chList"></div>
     </div>
   </div>
@@ -519,6 +570,7 @@ const CH_COLORS = ['#38bdf8', '#22c55e', '#f59e0b', '#a855f7', '#fb7185', '#2dd4
 let state = {
   config: {},
   jobs: [],
+  chartHistory: [],
   local: { path: '', parent: null, entries: [], selected: new Set() },
   remote: { path: '', entries: [], selected: new Set(), connected: false },
   tab: 'live',
@@ -592,6 +644,15 @@ async function loadLocal(path) {
   state.local.entries = res.entries || [];
   state.local.selected.clear();
   el('localPath').value = res.path;
+  // Sync drive selector dropdown with the active Windows drive root (e.g. "G:\").
+  const m = String(res.path || '').match(/^([A-Za-z]:\\)/);
+  if (m) {
+    const driveRoot = m[1].toUpperCase();
+    const sel = el('localRoots');
+    if (Array.from(sel.options).some(o => o.value.toUpperCase() === driveRoot)) {
+      sel.value = driveRoot;
+    }
+  }
   renderTable('local');
 }
 
@@ -752,8 +813,15 @@ async function startTransfer(dir) {
 }
 
 async function cancelActive() {
-  await api('/api/transfer/cancel', {});
-  toast('已发送取消指令');
+  const btn = el('btnCancel');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/transfer/cancel', {});
+    toast(res && res.cancelled ? '已发送取消指令' : '当前无进行中的传输');
+  } finally {
+    setTimeout(() => { if (btn) btn.disabled = false; }, 600);
+  }
+  pollState();
 }
 
 async function clearHistory() {
@@ -809,101 +877,153 @@ function switchTab(tab) {
   el('livePanel').style.display = tab === 'live' ? 'grid' : 'none';
   el('histPanel').style.display = tab === 'hist' ? 'block' : 'none';
   el('btnClearHist').style.display = tab === 'hist' ? 'inline-block' : 'none';
+  if (tab === 'live') renderChart(lastChartJob);
 }
 
 function stateLabel(s) {
   return { queued:'排队中', connecting:'连接中', transferring:'传输中', completed:'已完成', failed:'失败', cancelled:'已取消' }[s] || s;
 }
 
+let lastChartJob = null;
 function renderChart(job) {
+  lastChartJob = job || null;
   const canvas = el('speedChart');
+  const peakEl = el('chartPeak');
+  const emptyEl = el('chartEmpty');
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const w = Math.max(1, Math.round(rect.width));
+  const h = Math.max(1, Math.round(rect.height));
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(h * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
   const ctx = canvas.getContext('2d');
-  const w = canvas.width, h = canvas.height;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   const WINDOW_MS = 60000;
+  const GAP_BREAK_MS = 3000;
   ctx.clearRect(0, 0, w, h);
 
   // Subtle horizontal & vertical Task-Manager-style grid (15s vertical intervals)
   ctx.strokeStyle = 'rgba(148,163,184,0.12)';
   ctx.lineWidth = 1;
   for (let i = 1; i < 4; i++) {
-    const y = (h / 4) * i;
+    const y = Math.round((h / 4) * i) + 0.5;
     ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
   }
   for (let i = 1; i < 4; i++) {
-    const x = (w / 4) * i;
+    const x = Math.round((w / 4) * i) + 0.5;
     ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
   }
 
-  const raw = job && job.speed_history ? job.speed_history : [];
+  // Prefer continuous global 60s chart history so finishing one file doesn't wipe the curve.
+  const raw = (state.chartHistory && state.chartHistory.length)
+    ? state.chartHistory
+    : (job && job.speed_history ? job.speed_history : []);
   if (!raw.length) {
-    ctx.fillStyle = 'rgba(139,155,185,0.5)';
-    ctx.font = '13px system-ui';
-    ctx.fillText('暂无实时吞吐数据', 16, h / 2 + 4);
+    peakEl.style.display = 'none';
+    emptyEl.style.display = 'flex';
     return;
   }
 
-  // Rolling 60-second window anchored to the right edge (like Windows Task Manager).
-  const endT = Math.max(raw[raw.length - 1].t, job.elapsed_ms || 0);
+  // Rolling 60-second window anchored to the latest sample on the right edge.
+  const endT = raw[raw.length - 1].t;
   const startT = endT - WINDOW_MS;
   const samples = raw.filter(s => s.t >= startT);
-  if (!samples.length) return;
+  if (!samples.length) {
+    peakEl.style.display = 'none';
+    emptyEl.style.display = 'flex';
+    return;
+  }
+  emptyEl.style.display = 'none';
 
   let maxBps = 1024 * 1024;
   for (const s of samples) {
     if (s.bps > maxBps) maxBps = s.bps;
     for (const [, cb] of s.ch) if (cb > maxBps) maxBps = cb;
   }
+  const peakRaw = maxBps;
   maxBps *= 1.15;
 
-  const padL = 4, padR = 4, padT = 10, padB = 18;
+  const padL = 4, padR = 4, padT = 18, padB = 18;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
   const xOf = t => padL + ((t - startT) / WINDOW_MS) * plotW;
   const yOf = bps => padT + plotH - (bps / maxBps) * plotH;
 
+  // Group contiguous samples so separate manual transfers minutes apart don't draw a diagonal line.
+  const segments = [];
+  for (const s of samples) {
+    const seg = segments[segments.length - 1];
+    if (!seg || s.t - seg[seg.length - 1].t > GAP_BREAK_MS) {
+      segments.push([s]);
+    } else {
+      seg.push(s);
+    }
+  }
+
+  // Collect stable channel label order for consistent colors across transfers.
+  const chLabels = [];
+  const latestCh = samples[samples.length - 1].ch || [];
+  for (const [lbl] of latestCh) if (!chLabels.includes(lbl)) chLabels.push(lbl);
+  for (const s of samples) {
+    for (const [lbl] of (s.ch || [])) if (!chLabels.includes(lbl)) chLabels.push(lbl);
+  }
+
   // Per-channel lines
-  const chCount = samples[samples.length - 1].ch.length;
-  for (let c = 0; c < chCount; c++) {
+  for (let c = 0; c < chLabels.length; c++) {
+    const lbl = chLabels[c];
     ctx.strokeStyle = CH_COLORS[c % CH_COLORS.length];
     ctx.globalAlpha = 0.55;
     ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    samples.forEach((s, i) => {
-      const val = (s.ch[c] && s.ch[c][1]) || 0;
-      const x = xOf(s.t), y = yOf(val);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    for (const seg of segments) {
+      let started = false;
+      ctx.beginPath();
+      for (const s of seg) {
+        const entry = (s.ch || []).find(([k]) => k === lbl);
+        if (!entry) { started = false; continue; }
+        const x = xOf(s.t), y = yOf(entry[1] || 0);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      }
+      if (started) ctx.stroke();
+    }
   }
 
-  // Total throughput area fill
+  // Total throughput area fill (per segment)
   ctx.globalAlpha = 0.16;
   ctx.fillStyle = '#38bdf8';
-  ctx.beginPath();
-  ctx.moveTo(xOf(samples[0].t), padT + plotH);
-  samples.forEach(s => ctx.lineTo(xOf(s.t), yOf(s.bps)));
-  ctx.lineTo(xOf(samples[samples.length - 1].t), padT + plotH);
-  ctx.closePath();
-  ctx.fill();
+  for (const seg of segments) {
+    ctx.beginPath();
+    ctx.moveTo(xOf(seg[0].t), padT + plotH);
+    for (const s of seg) ctx.lineTo(xOf(s.t), yOf(s.bps));
+    ctx.lineTo(xOf(seg[seg.length - 1].t), padT + plotH);
+    ctx.closePath();
+    ctx.fill();
+  }
 
   // Total throughput line
   ctx.globalAlpha = 1;
   ctx.strokeStyle = '#38bdf8';
   ctx.lineWidth = 2.2;
-  ctx.beginPath();
-  samples.forEach((s, i) => {
-    const x = xOf(s.t), y = yOf(s.bps);
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
+  for (const seg of segments) {
+    ctx.beginPath();
+    seg.forEach((s, i) => {
+      const x = xOf(s.t), y = yOf(s.bps);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
 
-  ctx.fillStyle = 'rgba(230,236,248,0.65)';
-  ctx.font = '11px ui-monospace, monospace';
-  ctx.fillText('峰值 ' + fmtSpeed(maxBps / 1.15), 8, 14);
-  ctx.fillStyle = 'rgba(139,155,185,0.7)';
-  ctx.fillText('60 秒', 8, h - 4);
-  ctx.fillText('0', w - 14, h - 4);
+  peakEl.textContent = '峰值 ' + fmtSpeed(peakRaw);
+  peakEl.style.display = 'inline';
 }
+
+window.addEventListener('resize', () => renderChart(lastChartJob));
 
 function renderJobs() {
   const jobs = state.jobs || [];
@@ -914,15 +1034,28 @@ function renderJobs() {
 
   el('btnCancel').style.display = (active || queued) ? 'inline-block' : 'none';
   if (latest) {
+    const batchJobs = latest.batch_id
+      ? jobs.filter(j => j.batch_id === latest.batch_id).sort((a, b) => a.id - b.id)
+      : [latest];
+    const batchFiles = batchJobs.reduce((acc, j) => acc + Number(j.total_files || 0), 0);
+    const batchDirs = batchJobs.reduce((acc, j) => acc + Number(j.total_dirs || 0), 0);
+    const batchIdx = batchJobs.findIndex(j => j.id === latest.id);
+    const batchTag = batchJobs.length > 1 ? ` (${batchIdx + 1}/${batchJobs.length})` : '';
+
     const dirTxt = latest.direction === 'push' ? '推送 →' : '← 拉取';
     const srcLabel = formatSources(latest.sources);
-    el('jobTitle').textContent = `#${latest.id} ${dirTxt} ${srcLabel} → ${latest.dest}` + (latest.error ? ` · 错误: ${latest.error}` : '');
-    el('jobTitle').style.color = latest.error ? '#fca5a5' : '';
+    const suffix = latest.state === 'cancelled'
+      ? ' · 已取消'
+      : (latest.error ? ` · 错误: ${latest.error}` : '');
+    const titleTxt = `#${latest.id}${batchTag} ${dirTxt} ${srcLabel} → ${latest.dest}${suffix}`;
+    el('jobTitle').textContent = titleTxt;
+    el('jobTitle').title = titleTxt;
+    el('jobTitle').style.color = (latest.error && latest.state !== 'cancelled') ? '#fca5a5' : '';
     const liveBps = active ? (latest.instant_bps || latest.avg_bps) : latest.avg_bps;
     el('liveSpeed').textContent = fmtSpeed(liveBps);
     el('liveBytes').textContent = fmtBytes(latest.total_bytes);
     el('liveElapsed').textContent = (latest.elapsed_ms / 1000).toFixed(2) + ' s';
-    el('liveFiles').textContent = `${latest.total_files} / ${latest.total_dirs}`;
+    el('liveFiles').textContent = `${batchFiles} / ${batchDirs}`;
     el('liveState').textContent = stateLabel(latest.state);
     el('liveState').className = 'st-' + latest.state;
 
@@ -976,6 +1109,7 @@ async function pollState() {
     const res = await api('/api/state');
     state.config = res.config || state.config;
     state.jobs = res.jobs || [];
+    state.chartHistory = res.chart_history || state.chartHistory;
     updateModeSummary();
     const isActive = renderJobs();
     if (lastActive && !isActive) {
@@ -999,6 +1133,7 @@ async function init() {
   const res = await api('/api/state');
   state.config = res.config || {};
   state.jobs = res.jobs || [];
+  state.chartHistory = res.chart_history || [];
   const remDir = state.config.last_remote_dir || '/sdcard';
   state.remote.path = remDir;
   el('remotePath').value = remDir;

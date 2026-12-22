@@ -41,6 +41,7 @@ pub fn run_winusb_push_or_pull_with_stats(
     _stats_slot: Option<
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<hybridfilexfer_core::stats::TransferStats>>>>,
     >,
+    _cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
     Err("--usb-mode winusb is only supported on Windows".into())
 }
@@ -57,7 +58,7 @@ mod imp {
     use std::ffi::c_void;
     use std::fs::{self, File};
     use std::io::{self, Cursor, Read, Write};
-    use std::net::TcpStream;
+    use std::net::{Shutdown, TcpStream};
     use std::os::windows::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
@@ -310,6 +311,7 @@ mod imp {
             wait: Bool,
         ) -> Bool;
         fn WinUsb_FlushPipe(iface_handle: Handle, pipe_id: u8) -> Bool;
+        fn WinUsb_AbortPipe(iface_handle: Handle, pipe_id: u8) -> Bool;
     }
 
     #[link(name = "crypt32")]
@@ -812,6 +814,37 @@ mod imp {
             Ok(())
         }
 
+        fn set_pipe_timeouts(&self, pipe_in_ms: u32, pipe_out_ms: u32) {
+            unsafe {
+                let _ = WinUsb_SetPipePolicy(
+                    self.iface,
+                    self.pipe_in,
+                    PIPE_TRANSFER_TIMEOUT,
+                    4,
+                    &pipe_in_ms as *const _ as *const c_void,
+                );
+                let _ = WinUsb_SetPipePolicy(
+                    self.iface,
+                    self.pipe_out,
+                    PIPE_TRANSFER_TIMEOUT,
+                    4,
+                    &pipe_out_ms as *const _ as *const c_void,
+                );
+            }
+        }
+
+        fn abort_pipe_in(&self) {
+            unsafe {
+                let _ = WinUsb_AbortPipe(self.iface, self.pipe_in);
+            }
+        }
+
+        fn abort_pipe_out(&self) {
+            unsafe {
+                let _ = WinUsb_AbortPipe(self.iface, self.pipe_out);
+            }
+        }
+
         fn send_msg(&self, cmd: u32, arg0: u32, arg1: u32, data: &[u8]) -> io::Result<()> {
             let _guard = self.write_mu.lock().unwrap();
             let hdr = encode_adb_header(cmd, arg0, arg1, data.len());
@@ -997,6 +1030,15 @@ mod imp {
     }
 
     fn adb_handshake(usb: &WinUsbAdb, reader: &mut ExactUsbReader) -> io::Result<(u32, bool)> {
+        // Use a finite timeout during handshake so a wedged/offline adbd fails fast
+        // with a clear error instead of hanging the GUI indefinitely.
+        usb.set_pipe_timeouts(3_000, 3_000);
+        let res = adb_handshake_inner(usb, reader);
+        usb.set_pipe_timeouts(0, 0);
+        res
+    }
+
+    fn adb_handshake_inner(usb: &WinUsbAdb, reader: &mut ExactUsbReader) -> io::Result<(u32, bool)> {
         let (key_path, pub_path) = default_adb_key_paths();
         // NOTE: Do NOT include trailing NUL in CNXN banner so adbd recognizes `delayed_ack`.
         let features =
@@ -1418,6 +1460,7 @@ mod imp {
 
     fn open_with_retry() -> io::Result<(Arc<WinUsbAdb>, u32, bool)> {
         let mut last = None;
+        let mut hs_failures = 0usize;
         for attempt in 0..10 {
             match WinUsbAdb::open() {
                 Ok(usb) => {
@@ -1428,7 +1471,21 @@ mod imp {
                             drop(reader);
                             return Ok((usb, peer_max, has_dack));
                         }
-                        Err(e) => last = Some(e),
+                        Err(e) => {
+                            hs_failures += 1;
+                            let msg = e.to_string();
+                            last = Some(if msg.contains("err=121") {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "ADB 握手超时（手机 adbd 可能处于 offline 状态，请在手机上开关一次 USB 调试或重新插拔数据线）",
+                                )
+                            } else {
+                                e
+                            });
+                            if hs_failures >= 2 {
+                                break;
+                            }
+                        }
                     }
                 }
                 Err(e) => last = Some(e),
@@ -1900,6 +1957,7 @@ mod imp {
             checksum_mode,
             token,
             None,
+            None,
         )
     }
 
@@ -1916,7 +1974,17 @@ mod imp {
         checksum_mode: ChecksumMode,
         token: &str,
         stats_slot: Option<Arc<Mutex<Option<Arc<TransferStats>>>>>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(), String> {
+        let is_cancelled = || {
+            cancel
+                .as_deref()
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
+        if is_cancelled() {
+            return Err("transfer cancelled".into());
+        }
         let (usb, peer_max, has_dack) =
             open_with_retry().map_err(|e| format!("WinUSB ADB open failed: {e}"))?;
         eprintln!(
@@ -2049,6 +2117,11 @@ mod imp {
             return Err(format!("server not ready: {ready:?}"));
         }
 
+        if is_cancelled() {
+            let _ = usb.send_msg(A_CLSE, ctrl_local, ctrl_remote, &[]);
+            return Err("transfer cancelled".into());
+        }
+
         let stats = Arc::new(TransferStats::new(labels));
         if let Some(slot) = &stats_slot {
             *slot.lock().unwrap() = Some(Arc::clone(&stats));
@@ -2068,6 +2141,7 @@ mod imp {
                 sources.iter().map(PathBuf::from).collect(),
                 server_hello.checksum_mode,
                 Arc::clone(&stats),
+                cancel.clone(),
             )
         } else {
             run_winusb_pull_decoupled(
@@ -2080,6 +2154,7 @@ mod imp {
                 wifi_chans,
                 PathBuf::from(dest),
                 Arc::clone(&stats),
+                cancel.clone(),
             )
         };
 
@@ -2088,10 +2163,16 @@ mod imp {
         stop_rep.store(true, Ordering::Relaxed);
         let _ = reporter.join();
 
-        for s in 0..usb_streams {
-            let _ = usb.send_msg(A_CLSE, 101 + s as u32, usb_remote_ids[s], &[]);
+        if !is_cancelled() {
+            for s in 0..usb_streams {
+                let _ = usb.send_msg(A_CLSE, 101 + s as u32, usb_remote_ids[s], &[]);
+            }
+            let _ = usb.send_msg(A_CLSE, ctrl_local, ctrl_remote, &[]);
+        } else {
+            usb.set_pipe_timeouts(1_000, 1_000);
+            let _ = usb.send_msg(A_CLSE, ctrl_local, ctrl_remote, &[]);
+            return Err("transfer cancelled".into());
         }
-        let _ = usb.send_msg(A_CLSE, ctrl_local, ctrl_remote, &[]);
 
         res.map_err(|e| format!("transfer failed: {e}"))?;
         print_final_snapshot(
@@ -2113,6 +2194,64 @@ mod imp {
     ///   1 MiB buffers back to the USB RX thread via a zero-alloc pool channel.
     /// - Any WiFi TcpStream channels run concurrently in their own threads, writing into the same
     ///   SharedFileTable.
+    fn spawn_cancel_watcher(
+        usb: Arc<WinUsbAdb>,
+        cancel: Option<Arc<AtomicBool>>,
+        queue: Option<Arc<WorkQueue>>,
+        wifi_shutdown: Vec<TcpStream>,
+        pull_close_streams: Option<Vec<(u32, u32)>>,
+    ) -> (Arc<AtomicBool>, Option<thread::JoinHandle<()>>) {
+        let finished = Arc::new(AtomicBool::new(false));
+        let Some(cancel_flag) = cancel else {
+            return (finished, None);
+        };
+        let fin_c = Arc::clone(&finished);
+        let handle = thread::Builder::new()
+            .name("hfx-winusb-cancel".into())
+            .spawn(move || {
+                while !fin_c.load(Ordering::Relaxed) {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        if let Some(q) = &queue {
+                            q.abort();
+                        }
+                        for s in &wifi_shutdown {
+                            let _ = s.shutdown(Shutdown::Both);
+                        }
+                        if let Some(streams) = &pull_close_streams {
+                            // PULL has no overlapped TX ring, so sending A_CLSE immediately is
+                            // protocol-safe and stops adbd cleanly without cutting any host->device frame.
+                            for &(lid, rid) in streams {
+                                let _ = usb.send_msg(A_CLSE, lid, rid, &[]);
+                            }
+                            let deadline = Instant::now() + Duration::from_millis(1_500);
+                            while !fin_c.load(Ordering::Relaxed) && Instant::now() < deadline {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            if !fin_c.load(Ordering::Relaxed) {
+                                usb.abort_pipe_in();
+                            }
+                        } else {
+                            // PUSH: do NOT abort pipe_out eagerly — cutting an A_WRTE payload in half
+                            // permanently wedges adbd in `offline` state! Let in-flight complete frames
+                            // drain cleanly (<=16 MiB), only falling back to abort if the link is dead.
+                            let deadline = Instant::now() + Duration::from_millis(5_000);
+                            while !fin_c.load(Ordering::Relaxed) && Instant::now() < deadline {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            if !fin_c.load(Ordering::Relaxed) {
+                                usb.abort_pipe_in();
+                                usb.abort_pipe_out();
+                            }
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .ok();
+        (finished, handle)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_winusb_pull_decoupled(
         usb: Arc<WinUsbAdb>,
@@ -2124,9 +2263,27 @@ mod imp {
         wifi_chans: Vec<(String, TcpStream)>,
         dest_root: PathBuf,
         stats: Arc<TransferStats>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> io::Result<()> {
         let usb_streams = usb_remote_ids.len();
         let table = Arc::new(SharedFileTable::new(dest_root));
+        let wifi_shutdown: Vec<TcpStream> = wifi_chans
+            .iter()
+            .filter_map(|(_, s)| s.try_clone().ok())
+            .collect();
+        let mut pull_close_streams: Vec<(u32, u32)> = usb_remote_ids
+            .iter()
+            .enumerate()
+            .map(|(s, &rid)| (101 + s as u32, rid))
+            .collect();
+        pull_close_streams.push((ctrl_local, ctrl_remote));
+        let (watcher_done, watcher_handle) = spawn_cancel_watcher(
+            Arc::clone(&usb),
+            cancel.clone(),
+            None,
+            wifi_shutdown,
+            Some(pull_close_streams),
+        );
 
         let (pkt_tx, pkt_rx) = mpsc::sync_channel::<RxPacket>(RX_POOL_BUFFERS);
         let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
@@ -2138,6 +2295,7 @@ mod imp {
         let remote_err_rx = Arc::clone(&remote_err);
         let usb_rx = Arc::clone(&usb);
         let usb_remote_copy = usb_remote_ids.to_vec();
+        let cancel_rx = cancel.clone();
 
         // Thread 1: Pure WinUSB RX reader (zero disk I/O!)
         let free_tx_rx = free_tx.clone();
@@ -2150,12 +2308,28 @@ mod imp {
                 let mut closed_cnt = 0usize;
                 let mut ctrl_acc = Vec::new();
                 while closed_cnt < usb_streams {
+                    if cancel_rx
+                        .as_deref()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
                     let mut buf = free_rx
                         .recv()
                         .unwrap_or_else(|_| Vec::with_capacity(1024 * 1024 + 4096));
                     let (cmd, arg0, arg1, len) = match reader.read_msg(&mut buf) {
                         Ok(v) => v,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            if cancel_rx
+                                .as_deref()
+                                .map(|f| f.load(Ordering::Relaxed))
+                                .unwrap_or(false)
+                            {
+                                break;
+                            }
+                            return Err(e);
+                        }
                     };
                     match cmd {
                         A_WRTE if arg1 == ctrl_local => {
@@ -2243,6 +2417,7 @@ mod imp {
         let table_usb = Arc::clone(&table);
         let stats_usb = Arc::clone(&stats);
         let free_tx_writer = free_tx;
+        let cancel_writer = cancel.clone();
         let writer_handle = thread::Builder::new()
             .name("hfx-winusb-writer".into())
             .spawn(move || -> io::Result<()> {
@@ -2250,6 +2425,13 @@ mod imp {
                     (0..usb_streams).map(|_| HfxStreamParser::new()).collect();
                 let mut done_cnt = 0usize;
                 while let Ok(pkt) = pkt_rx.recv() {
+                    if cancel_writer
+                        .as_deref()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
                     match pkt {
                         RxPacket::Data { stream_idx, buf } => {
                             let was_done = parsers[stream_idx].done;
@@ -2281,11 +2463,40 @@ mod imp {
             let ch_idx = usb_streams + wi;
             let tbl = Arc::clone(&table);
             let st = Arc::clone(&stats);
+            let c_wifi = cancel.clone();
             let h = thread::spawn(move || -> io::Result<()> {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                 let mut parser = HfxStreamParser::new();
                 let mut tmp = vec![0u8; 512 * 1024];
                 while !parser.done {
-                    let n = stream.read(&mut tmp)?;
+                    if c_wifi
+                        .as_deref()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    let n = match stream.read(&mut tmp) {
+                        Ok(n) => n,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            if c_wifi
+                                .as_deref()
+                                .map(|f| f.load(Ordering::Relaxed))
+                                .unwrap_or(false)
+                            {
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    };
                     if n == 0 {
                         break;
                     }
@@ -2305,6 +2516,20 @@ mod imp {
                     wifi_err = Some(e);
                 }
             }
+        }
+        watcher_done.store(true, Ordering::Relaxed);
+        if let Some(wh) = watcher_handle {
+            let _ = wh.join();
+        }
+        if cancel
+            .as_deref()
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
         }
         rx_res?;
         w_res?;
@@ -2330,10 +2555,22 @@ mod imp {
         sources: Vec<PathBuf>,
         checksum_mode: ChecksumMode,
         stats: Arc<TransferStats>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> io::Result<()> {
         let usb_streams = usb_remote_ids.len();
         let total_channels = usb_streams + wifi_chans.len();
         let queue = Arc::new(WorkQueue::new(total_channels));
+        let wifi_shutdown: Vec<TcpStream> = wifi_chans
+            .iter()
+            .filter_map(|(_, s)| s.try_clone().ok())
+            .collect();
+        let (watcher_done, watcher_handle) = spawn_cancel_watcher(
+            Arc::clone(&usb),
+            cancel.clone(),
+            Some(Arc::clone(&queue)),
+            wifi_shutdown,
+            None,
+        );
         let walk_q = Arc::clone(&queue);
         let walker = thread::Builder::new()
             .name("hfx-walk".into())
@@ -2344,12 +2581,20 @@ mod imp {
         let usb_ack = Arc::clone(&usb);
         let remote_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let remote_err_c = Arc::clone(&remote_err);
+        let cancel_ack = cancel.clone();
         let ack_handle = thread::Builder::new()
             .name("hfx-winusb-ack".into())
             .spawn(move || {
                 let mut buf = Vec::with_capacity(4096);
                 let mut ctrl_acc = Vec::new();
                 loop {
+                    if cancel_ack
+                        .as_deref()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
                     match reader.read_msg(&mut buf) {
                         Ok((A_OKAY, _arg0, arg1, len))
                             if arg1 >= 101 && (arg1 - 101) < usb_streams as u32 =>
@@ -2412,10 +2657,22 @@ mod imp {
             let q = Arc::clone(&queue);
             let st = Arc::clone(&stats);
             let ann = Arc::clone(&announced);
+            let c_wifi = cancel.clone();
             let h = thread::spawn(move || -> io::Result<()> {
                 let mut open_file: Option<(u32, File)> = None;
                 let mut buf = vec![0u8; 4 * 1024 * 1024];
                 while let Some(item) = q.next_work(st.channels[ch_idx].ema_bps()) {
+                    if c_wifi
+                        .as_deref()
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        q.abort();
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "transfer cancelled",
+                        ));
+                    }
                     match item {
                         WorkItem::DirBatch(dirs) => {
                             let mut payload = Vec::new();
@@ -2607,6 +2864,12 @@ mod imp {
             Ok(())
         };
 
+        let is_cancelled = || {
+            cancel
+                .as_deref()
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
         let send_usb_frame = |usb_ref: &WinUsbAdb,
                               slots: &mut [OvSlot],
                               next: &mut usize,
@@ -2618,6 +2881,12 @@ mod imp {
                               done_flag: &mut bool|
          -> io::Result<usize> {
             loop {
+                if is_cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "transfer cancelled",
+                    ));
+                }
                 while let Ok((s, add)) = ack_rx.try_recv() {
                     if s == usize::MAX {
                         *done_flag = true;
@@ -2640,33 +2909,65 @@ mod imp {
                 let s = match chosen {
                     Some(s) => s,
                     None => {
-                        let (s, add) = ack_rx.recv().map_err(|_| {
-                            io::Error::new(io::ErrorKind::UnexpectedEof, "ack chan closed")
-                        })?;
-                        if s == usize::MAX {
-                            *done_flag = true;
-                            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "remote finished early"));
+                        match ack_rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok((s, add)) => {
+                                if s == usize::MAX {
+                                    *done_flag = true;
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "remote finished early",
+                                    ));
+                                }
+                                if add < 0 {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::ConnectionReset,
+                                        "USB stream closed",
+                                    ));
+                                }
+                                budgets[s] += add;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err(if is_cancelled() {
+                                    io::Error::new(
+                                        io::ErrorKind::Interrupted,
+                                        "transfer cancelled",
+                                    )
+                                } else {
+                                    io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "ack chan closed",
+                                    )
+                                });
+                            }
                         }
-                        if add < 0 {
-                            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "USB stream closed"));
-                        }
-                        budgets[s] += add;
-                        continue;
                     }
                 };
                 budgets[s] -= want_len as i64;
 
+                // Fill payload slot BEFORE submitting the 24-byte ADB header so a read error
+                // or cancellation can never leave a dangling header without its payload on the wire.
                 let h_idx = *next;
                 *next = (*next + 1) % slots.len();
+                let p_idx = *next;
+                *next = (*next + 1) % slots.len();
+                wait_slot(&mut slots[p_idx])?;
+                if let Err(e) = fill(&mut slots[p_idx].buf[..want_len]) {
+                    budgets[s] += want_len as i64;
+                    return Err(e);
+                }
+                if is_cancelled() {
+                    budgets[s] += want_len as i64;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "transfer cancelled",
+                    ));
+                }
                 wait_slot(&mut slots[h_idx])?;
                 let adb_hdr = encode_adb_header(A_WRTE, 101 + s as u32, remote_ids[s], want_len);
                 slots[h_idx].buf[..24].copy_from_slice(&adb_hdr);
                 submit_slot(&mut slots[h_idx], 24)?;
-
-                let p_idx = *next;
-                *next = (*next + 1) % slots.len();
-                wait_slot(&mut slots[p_idx])?;
-                fill(&mut slots[p_idx].buf[..want_len])?;
                 submit_slot(&mut slots[p_idx], want_len)?;
 
                 if want_len % usb_ref.max_packet_out as usize == 0 {
@@ -2687,7 +2988,20 @@ mod imp {
         };
 
         let mut push_err: Option<io::Error> = None;
-        while let Some(item) = queue.next_work(256 * 1024 * 1024) {
+        // Track true wall-clock aggregate USB TX throughput (EMA) so USB 10G stays at
+        // max chunk size while USB 2.0 adapts down for smoother pacing and tail balancing.
+        let mut usb_rate_bps: u64 = 128 * 1024 * 1024;
+        let mut usb_win_start = Instant::now();
+        let mut usb_win_bytes: u64 = 0;
+        while let Some(item) = queue.next_work(usb_rate_bps) {
+            if is_cancelled() {
+                queue.abort();
+                push_err = Some(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "transfer cancelled",
+                ));
+                break;
+            }
             let res: io::Result<()> = (|| match item {
                 WorkItem::DirBatch(dirs) => {
                     flush_all(&mut tx_slots)?;
@@ -2802,6 +3116,12 @@ mod imp {
                     let mut rem = chunk.len as usize;
                     let mut cur_off = chunk.offset;
                     while rem > 0 {
+                        if is_cancelled() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "transfer cancelled",
+                            ));
+                        }
                         let plen = rem.min(max_chunk_payload);
                         let is_last_sub = chunk.is_last_chunk && plen == rem;
                         let mut flags = if is_last_sub { FLAG_LAST_CHUNK } else { 0 };
@@ -2857,6 +3177,15 @@ mod imp {
                         )?;
                         stats.channels[s].record_chunk(plen as u64, t0.elapsed());
                         stats.add_bytes(plen as u64);
+                        usb_win_bytes += plen as u64;
+                        let win_ms = usb_win_start.elapsed().as_millis() as u64;
+                        if win_ms >= 200 {
+                            let sample_bps = ((usb_win_bytes as u128 * 1000) / win_ms as u128) as u64;
+                            usb_rate_bps = ((usb_rate_bps as u128 * 50 + sample_bps as u128 * 50) / 100)
+                                .max(1024 * 1024) as u64;
+                            usb_win_start = Instant::now();
+                            usb_win_bytes = 0;
+                        }
                         cur_off += plen as u64;
                         rem -= plen;
                     }
@@ -2873,11 +3202,24 @@ mod imp {
             }
         }
 
-        let _ = flush_all(&mut tx_slots);
-        // Send EndOfStream on every WinUSB data stream
-        let eos = DataFrameHeader::new(FrameType::EndOfStream, 0, 0, 0, 0, 0).encode();
-        for (s, &rid) in usb_remote_ids.iter().enumerate() {
-            let _ = usb.send_msg(A_WRTE, 101 + s as u32, rid, &eos);
+        if !is_cancelled() {
+            let _ = flush_all(&mut tx_slots);
+            // Send EndOfStream on every WinUSB data stream
+            let eos = DataFrameHeader::new(FrameType::EndOfStream, 0, 0, 0, 0, 0).encode();
+            for (s, &rid) in usb_remote_ids.iter().enumerate() {
+                let _ = usb.send_msg(A_WRTE, 101 + s as u32, rid, &eos);
+            }
+        } else {
+            // Reap every already-submitted complete (header, payload) pair cleanly so
+            // adbd framing stays intact and remains online after cancellation.
+            for s in tx_slots.iter_mut() {
+                let _ = wait_slot(s);
+            }
+            for (s, &rid) in usb_remote_ids.iter().enumerate() {
+                let _ = usb.send_msg(A_CLSE, 101 + s as u32, rid, &[]);
+            }
+            // Wake ack_handle (host-side read only; never corrupts host->device framing).
+            usb.abort_pipe_in();
         }
 
         let _ = walker.join();
@@ -2888,15 +3230,25 @@ mod imp {
                 }
             }
         }
-        if push_err.is_none() && !remote_done {
+        if push_err.is_none() && !remote_done && !is_cancelled() {
             while let Ok((s, _)) = ack_rx.recv() {
-                if s == usize::MAX {
+                if s == usize::MAX || is_cancelled() {
                     break;
                 }
             }
         }
         drop(ack_rx);
         let _ = ack_handle.join();
+        watcher_done.store(true, Ordering::Relaxed);
+        if let Some(wh) = watcher_handle {
+            let _ = wh.join();
+        }
+        if is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
+        }
         if let Some(e) = push_err {
             return Err(e);
         }
