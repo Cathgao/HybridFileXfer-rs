@@ -2516,6 +2516,31 @@ mod imp {
             !self.files.lock().unwrap().is_empty()
         }
 
+        fn incomplete_summary(&self) -> String {
+            let map = self.files.lock().unwrap();
+            let count = map.len();
+            if count == 0 {
+                return "0 incomplete".into();
+            }
+            let mut items: Vec<String> = map
+                .values()
+                .take(3)
+                .map(|e| {
+                    let covered = e.ranges.lock().unwrap().covered_bytes();
+                    let name = e
+                        .final_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&e.rel_root);
+                    format!("{name} ({covered}/{})", e.total_size)
+                })
+                .collect();
+            if count > 3 {
+                items.push(format!("... +{} more", count - 3));
+            }
+            format!("{count} file(s) incomplete [{}]", items.join(", "))
+        }
+
         fn flush_all_meta(&self) {
             let entries: Vec<Arc<OpenFileEntry>> =
                 self.files.lock().unwrap().values().cloned().collect();
@@ -3403,6 +3428,27 @@ mod imp {
         usb.send_msg(A_WRTE, ctrl_local, ctrl_remote, &frame)
     }
 
+    fn filter_winusb_pull_resume_states(
+        dest_root: &Path,
+        candidates: &[hybridfilexfer_core::resume::ResumeCandidate],
+        states: &mut [hybridfilexfer_core::resume::FileResumeState],
+    ) {
+        use hybridfilexfer_core::resume::FileResumeState;
+        for (cand, st) in candidates.iter().zip(states.iter_mut()) {
+            // `SharedFileTable::register_file` only resumes disk-backed files >= RESUME_MIN_SIZE.
+            // If an older build left `.part` + `.part.hfx` for a smaller file, downgrade `Partial`
+            // to `None` so the sender retransmits `[0, size)` instead of leaving the entry stuck
+            // incomplete forever.
+            if matches!(st, FileResumeState::Partial(_)) && cand.size < RESUME_MIN_SIZE {
+                if let Ok(abs) = safe_join(dest_root, &cand.rel_path) {
+                    cleanup_meta(&abs);
+                    let _ = fs::remove_file(part_path(&abs));
+                }
+                *st = FileResumeState::None;
+            }
+        }
+    }
+
     fn pull_dest_has_any_existing(dest_root: &Path, sources: &[String]) -> bool {
         for src in sources {
             let Some(name) = super::source_basename(src) else {
@@ -3747,7 +3793,8 @@ mod imp {
                                 candidates.len()
                             ]
                         } else {
-                            let st = inspect_resume_states(&dest_root, &candidates);
+                            let mut st = inspect_resume_states(&dest_root, &candidates);
+                            filter_winusb_pull_resume_states(&dest_root, &candidates, &mut st);
                             let mut skipped_n = 0u64;
                             for (cand, s) in candidates.iter().zip(st.iter()) {
                                 if matches!(
@@ -4030,6 +4077,7 @@ mod imp {
         let usb_rx = Arc::clone(&usb);
         let usb_remote_copy = usb_remote_ids.to_vec();
         let cancel_rx = cancel.clone();
+        let table_rx = Arc::clone(&table);
 
         // Thread 1: Pipelined OVERLAPPED WinUSB RX reader (zero disk I/O!)
         let free_tx_rx = free_tx.clone();
@@ -4044,7 +4092,16 @@ mod imp {
                 let mut ctrl_acc = Vec::new();
                 let mut rx_err: Option<io::Error> = None;
                 let mut cancel_deadline: Option<Instant> = None;
-                let mut done_deadline: Option<Instant> = None;
+                // Resettable idle timer armed once `TransferDone` arrives on the control stream.
+                // Never cuts off in-flight data packets or slow-disk `free_rx` backpressure!
+                let mut done_idle_since: Option<Instant> = None;
+                let done_idle_limit = || {
+                    if table_rx.has_incomplete_files() {
+                        Duration::from_secs(15)
+                    } else {
+                        Duration::from_secs(2)
+                    }
+                };
 
                 while closed_cnt < usb_streams {
                     let cancelling = cancel_rx
@@ -4058,17 +4115,16 @@ mod imp {
                             break;
                         }
                     }
-                    if let Some(dl) = done_deadline {
-                        if Instant::now() >= dl {
-                            break;
-                        }
-                    }
                     let mut buf = free_rx
                         .recv()
                         .unwrap_or_else(|_| Vec::with_capacity(1024 * 1024 + 4096));
+                    if done_idle_since.is_some() {
+                        // Time spent blocked on disk write backpressure must not count as USB idle.
+                        done_idle_since = Some(Instant::now());
+                    }
                     let stop_check = || {
-                        if let Some(dl) = done_deadline {
-                            if Instant::now() >= dl {
+                        if let Some(since) = done_idle_since {
+                            if since.elapsed() >= done_idle_limit() {
                                 return true;
                             }
                         }
@@ -4091,8 +4147,8 @@ mod imp {
                         Ok(v) => v,
                         Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                             let _ = free_tx.send(buf);
-                            if let Some(dl) = done_deadline {
-                                if Instant::now() >= dl {
+                            if let Some(since) = done_idle_since {
+                                if since.elapsed() >= done_idle_limit() {
                                     break;
                                 }
                             }
@@ -4116,7 +4172,9 @@ mod imp {
                                 .as_deref()
                                 .map(|f| f.load(Ordering::Relaxed))
                                 .unwrap_or(false);
-                            if !now_cancelling && done_deadline.is_none() {
+                            let done_and_complete = done_idle_since.is_some()
+                                && !table_rx.has_incomplete_files();
+                            if !now_cancelling && !done_and_complete {
                                 rx_err = Some(e);
                             }
                             break;
@@ -4152,17 +4210,18 @@ mod imp {
                                             }
                                             Err(_) => {}
                                         }
-                                        // Allow up to 500ms for remaining A_CLSE replies, then exit
-                                        // instead of hanging forever if a stream was already skipped.
-                                        done_deadline.get_or_insert_with(|| {
-                                            Instant::now() + Duration::from_millis(500)
-                                        });
+                                        // Start resettable idle grace period while draining any
+                                        // remaining in-flight data packets and A_CLSE replies.
+                                        done_idle_since.get_or_insert_with(Instant::now);
                                     }
                                 }
                             }
                             let _ = free_tx.send(buf);
                         }
                         A_WRTE if arg1 >= data_local_base && (arg1 - data_local_base) < usb_streams as u32 => {
+                            if done_idle_since.is_some() {
+                                done_idle_since = Some(Instant::now());
+                            }
                             if cancelling {
                                 // Discard in-flight data while draining A_CLSE replies so we can
                                 // reuse the exact same WinUSB handle without reconnecting USB/MTP.
@@ -4196,6 +4255,9 @@ mod imp {
                             }
                         }
                         A_CLSE if arg1 >= data_local_base && (arg1 - data_local_base) < usb_streams as u32 => {
+                            if done_idle_since.is_some() {
+                                done_idle_since = Some(Instant::now());
+                            }
                             let s = (arg1 - data_local_base) as usize;
                             if !closed[s] {
                                 closed[s] = true;
@@ -4335,8 +4397,13 @@ mod imp {
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
+                            let wifi_idle_limit = if tbl.has_incomplete_files() {
+                                Duration::from_secs(15)
+                            } else {
+                                Duration::from_secs(2)
+                            };
                             if done_ok_wifi.load(Ordering::Acquire)
-                                && idle_since.elapsed() >= Duration::from_millis(500)
+                                && idle_since.elapsed() >= wifi_idle_limit
                             {
                                 break;
                             }
@@ -4461,7 +4528,10 @@ mod imp {
         }
         Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "incomplete PULL transfer: no active channels remaining",
+            format!(
+                "incomplete PULL transfer: no active channels remaining ({})",
+                table.incomplete_summary()
+            ),
         ))
     }
 
@@ -5720,6 +5790,48 @@ mod imp {
             assert!(!part_path(&base.join("big.bin")).exists());
             assert!(!meta_path(&base.join("big.bin")).exists());
             assert!(!table.has_incomplete_files());
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn stale_small_partial_resume_is_downgraded_and_cleaned_up() {
+            use hybridfilexfer_core::resume::{FileResumeState, ResumeCandidate};
+
+            let base = temp_dir("stale-partial-resume");
+            let small_p = base.join("small.bin");
+            let big_p = base.join("big.bin");
+            let small_size = 10 * 1024 * 1024u64; // < RESUME_MIN_SIZE (256 MiB)
+            let big_size = RESUME_MIN_SIZE + 4096;
+
+            fs::write(&part_path(&small_p), vec![0u8; 4096]).unwrap();
+            ResumeMeta::save_atomic(&small_p, small_size, 1_700_000_000_000, &[(0, 4096)]).unwrap();
+            fs::write(&part_path(&big_p), vec![0u8; 4096]).unwrap();
+            ResumeMeta::save_atomic(&big_p, big_size, 1_700_000_000_000, &[(0, 4096)]).unwrap();
+
+            let cands = vec![
+                ResumeCandidate {
+                    rel_path: "small.bin".into(),
+                    size: small_size,
+                    mtime_ms: 1_700_000_000_000,
+                },
+                ResumeCandidate {
+                    rel_path: "big.bin".into(),
+                    size: big_size,
+                    mtime_ms: 1_700_000_000_000,
+                },
+            ];
+            let mut states = inspect_resume_states(&base, &cands);
+            assert!(matches!(states[0], FileResumeState::Partial(_)));
+            assert!(matches!(states[1], FileResumeState::Partial(_)));
+
+            filter_winusb_pull_resume_states(&base, &cands, &mut states);
+            assert_eq!(states[0], FileResumeState::None);
+            assert!(!meta_path(&small_p).exists());
+            assert!(!part_path(&small_p).exists());
+            assert!(matches!(states[1], FileResumeState::Partial(_)));
+            assert!(meta_path(&big_p).exists());
+            assert!(part_path(&big_p).exists());
 
             let _ = fs::remove_dir_all(&base);
         }
