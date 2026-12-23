@@ -25,6 +25,7 @@ use hybridfilexfer_core::transfer::{run_receiver, run_sender, run_sender_with_re
 
 mod app;
 mod json;
+mod storage_detect;
 mod web_gui;
 mod winusb_adb;
 
@@ -33,11 +34,11 @@ fn print_usage() {
         "hybridfilexfer-pc (HybridFileXfer-rs CLI & GUI)\n\
          Usage:\n\
          \thybridfilexfer-pc gui  [--listen 127.0.0.1:5742] [--no-open]\n\
-         \thybridfilexfer-pc push [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <SRC>... <REMOTE_DEST>\n\
-         \thybridfilexfer-pc pull [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage ssd|hdd] [--checksum none|fast32] [--token TOK] <REMOTE_SRC>... <LOCAL_DEST>\n\
+         \thybridfilexfer-pc push [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage auto|ssd|hdd] [--checksum none|fast32] [--token TOK] <SRC>... <REMOTE_DEST>\n\
+         \thybridfilexfer-pc pull [--ctrl ADDR:PORT] [--channels A,B] [--streams 2] [--usb-streams 4] [--usb-mode adb|winusb|rndis] [--device ID] [--adb-port PORT] [--storage auto|ssd|hdd] [--checksum none|fast32] [--token TOK] <REMOTE_SRC>... <LOCAL_DEST>\n\
          \thybridfilexfer-pc ls   --ctrl ADDR:PORT [--token TOK] [REMOTE_DIR]\n\
          \thybridfilexfer-pc adb-forward [--port {DEFAULT_PORT}] [--device ID] [--adb-port PORT]\n\
-         \thybridfilexfer-pc bench [--channels 2] [--size-mb 256] [--small-files 200] [--storage ssd|hdd] [--checksum none|fast32]"
+         \thybridfilexfer-pc bench [--channels 2] [--size-mb 256] [--small-files 200] [--storage auto|ssd|hdd] [--checksum none|fast32]"
     );
 }
 
@@ -176,6 +177,7 @@ fn extract_ipv4(ip_addr_output: &str) -> Option<String> {
     None
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_storage(s: &str) -> Result<StorageType, String> {
     match s.to_ascii_lowercase().as_str() {
         "ssd" | "nvme" | "ufs" => Ok(StorageType::Ssd),
@@ -303,7 +305,7 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
     let mut device: Option<String> = None;
     let mut adb_port: Option<u16> = None;
     let mut daemon_port: u16 = DEFAULT_PORT;
-    let mut storage_type = StorageType::Ssd;
+    let mut storage_mode = storage_detect::StorageMode::Auto;
     let mut checksum_mode = ChecksumMode::None;
     let mut token = String::new();
     let mut positional = Vec::new();
@@ -368,7 +370,8 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
             }
             "--storage" => {
                 i += 1;
-                storage_type = parse_storage(args.get(i).ok_or("missing --storage value")?)?;
+                storage_mode =
+                    storage_detect::StorageMode::parse(args.get(i).ok_or("missing --storage value")?)?;
             }
             "--checksum" => {
                 i += 1;
@@ -388,6 +391,16 @@ fn cmd_push_or_pull(is_push: bool, args: &[String]) -> Result<(), String> {
     }
     let dest = positional.pop().unwrap();
     let sources = positional;
+    let storage_type = if is_push {
+        StorageType::Ssd
+    } else {
+        let resolved = storage_mode.resolve(Path::new(&dest));
+        eprintln!(
+            "storage mode={} -> {resolved:?} (dest={dest})",
+            storage_mode.as_str()
+        );
+        resolved
+    };
 
     let mut channel_addrs: Vec<String> = if channels_arg.is_empty() {
         Vec::new()
@@ -578,7 +591,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut num_channels = 2usize;
     let mut size_mb = 256usize;
     let mut small_files = 200usize;
-    let mut storage_type = StorageType::Ssd;
+    let mut storage_mode = storage_detect::StorageMode::Auto;
     let mut checksum_mode = ChecksumMode::None;
 
     let mut i = 0;
@@ -610,7 +623,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--storage" => {
                 i += 1;
-                storage_type = parse_storage(args.get(i).ok_or("missing --storage value")?)?;
+                storage_mode =
+                    storage_detect::StorageMode::parse(args.get(i).ok_or("missing --storage value")?)?;
             }
             "--checksum" => {
                 i += 1;
@@ -622,6 +636,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     let base = std::env::temp_dir().join(format!("hfx2-bench-{}", std::process::id()));
+    let storage_type = storage_mode.resolve(&base);
     let src_dir = base.join("src");
     let dst_dir = base.join("dst");
     let _ = fs::remove_dir_all(&base);

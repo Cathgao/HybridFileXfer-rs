@@ -83,6 +83,21 @@
     color: var(--accent);
     border: 1px solid rgba(56, 189, 248, 0.35);
   }
+  .badge-ssd {
+    background: rgba(52, 211, 153, 0.14);
+    color: #34d399;
+    border-color: rgba(52, 211, 153, 0.35);
+  }
+  .badge-hdd {
+    background: rgba(251, 191, 36, 0.14);
+    color: #fbbf24;
+    border-color: rgba(251, 191, 36, 0.35);
+  }
+  .badge-unknown {
+    background: rgba(148, 163, 184, 0.14);
+    color: var(--muted);
+    border-color: rgba(148, 163, 184, 0.3);
+  }
   .conn-group { display: flex; align-items: center; gap: 6px; flex: 1; max-width: 520px; }
   .conn-group input { flex: 1; padding: 6px 10px; font-family: var(--mono); font-size: 12px; }
   .status-pill {
@@ -443,7 +458,7 @@
   <!-- Local Pane -->
   <section class="pane">
     <div class="pane-head">
-      <div class="pane-title">💻 本地文件</div>
+      <div class="pane-title">💻 本地文件 <span id="localStorageBadge" class="badge" style="display:none;margin-left:6px;vertical-align:middle"></span></div>
       <div style="display:flex;gap:6px">
         <button class="btn-primary" id="btnPush" onclick="startTransfer('push')">推送所选 →</button>
       </div>
@@ -603,6 +618,7 @@
       <div class="field">
         <label>接收端存储类型</label>
         <select id="cfgStorage">
+          <option value="auto">自动检测 (推荐 · 按目标盘判断)</option>
           <option value="ssd">SSD / NVMe / UFS (并行直写)</option>
           <option value="hdd">HDD 机械盘 (顺序合并写)</option>
         </select>
@@ -690,7 +706,43 @@ function parentPath(p) {
 
 function updateModeSummary() {
   const c = state.config;
-  el('modeSummary').textContent = `WinUSB 直连 · ${c.storage_type||'ssd'} · checksum:${c.checksum_mode||'fast32'} · USB:${c.usb_streams||4}流 / WiFi:${c.streams||2}流`;
+  const st = c.storage_type || 'auto';
+  const det = state.local.storageDetected;
+  const stLabel = st === 'auto'
+    ? (det ? `auto→${det.toUpperCase()}` : 'auto')
+    : st;
+  el('modeSummary').textContent = `WinUSB 直连 · ${stLabel} · checksum:${c.checksum_mode||'fast32'} · USB:${c.usb_streams||4}流 / WiFi:${c.streams||2}流`;
+
+  const badge = el('localStorageBadge');
+  if (badge) {
+    badge.className = 'badge';
+    if (st === 'hdd') {
+      badge.textContent = 'HDD';
+      badge.classList.add('badge-hdd');
+      badge.title = '手动指定：HDD 机械盘（顺序合并写）';
+      badge.style.display = 'inline-block';
+    } else if (st === 'ssd') {
+      badge.textContent = 'SSD';
+      badge.classList.add('badge-ssd');
+      badge.title = '手动指定：SSD 固态盘（并行直写）';
+      badge.style.display = 'inline-block';
+    } else if (det === 'hdd') {
+      badge.textContent = 'HDD';
+      badge.classList.add('badge-hdd');
+      badge.title = '自动检测：HDD 机械盘（启用顺序合并写）';
+      badge.style.display = 'inline-block';
+    } else if (det === 'ssd') {
+      badge.textContent = 'SSD';
+      badge.classList.add('badge-ssd');
+      badge.title = '自动检测：SSD 固态盘（启用并行直写）';
+      badge.style.display = 'inline-block';
+    } else {
+      badge.textContent = '未知·SSD';
+      badge.classList.add('badge-unknown');
+      badge.title = '未能识别当前磁盘类型，默认按 SSD 处理';
+      badge.style.display = 'inline-block';
+    }
+  }
 }
 
 async function loadRoots() {
@@ -711,7 +763,9 @@ async function loadLocal(path) {
   state.local.path = res.path;
   state.local.parent = res.parent;
   state.local.entries = res.entries || [];
+  state.local.storageDetected = res.storage_detected || null;
   state.local.selected.clear();
+  updateModeSummary();
   el('localPath').value = res.path;
   // Sync drive selector dropdown with the active Windows drive root (e.g. "G:\").
   const m = String(res.path || '').match(/^([A-Za-z]:\\)/);
@@ -954,7 +1008,7 @@ function openSettings() {
   el('cfgChannels').value = c.channels || '';
   el('cfgStreams').value = c.streams || 2;
   el('cfgUsbStreams').value = c.usb_streams || 4;
-  el('cfgStorage').value = c.storage_type || 'ssd';
+  el('cfgStorage').value = c.storage_type || 'auto';
   el('cfgChecksum').value = c.checksum_mode || 'fast32';
   el('cfgOverwrite').checked = !!c.overwrite_existing;
   el('settingsModal').classList.add('open');

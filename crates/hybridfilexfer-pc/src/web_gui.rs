@@ -2,6 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -285,13 +286,19 @@ fn handle_http(stream: TcpStream, state: Arc<AppState>, life: Arc<Lifecycle>) ->
                         guard.last_local_dir = resolved.clone();
                         let _ = guard.save();
                     }
+                    let detected_storage = match crate::storage_detect::detect_storage_type(Path::new(&resolved)) {
+                        Some(hybridfilexfer_core::protocol::StorageType::Hdd) => "\"hdd\"",
+                        Some(hybridfilexfer_core::protocol::StorageType::Ssd) => "\"ssd\"",
+                        None => "null",
+                    };
                     format!(
-                        "{{\"ok\":true,\"path\":{},\"parent\":{},\"entries\":{}}}",
+                        "{{\"ok\":true,\"path\":{},\"parent\":{},\"storage_detected\":{},\"entries\":{}}}",
                         escape_str(&resolved),
                         match parent {
                             Some(p) => escape_str(&p),
                             None => "null".into(),
                         },
+                        detected_storage,
                         file_entries_to_json(&entries)
                     )
                 }

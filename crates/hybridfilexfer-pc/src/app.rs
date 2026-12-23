@@ -28,9 +28,10 @@ use hybridfilexfer_core::stats::{TransferSnapshot, TransferStats};
 use hybridfilexfer_core::transfer::{run_receiver_cancellable, run_sender_with_resume};
 
 use crate::json::{self, escape_str, JsonValue};
+use crate::storage_detect::StorageMode;
 use crate::{
-    adb_command, connect_control, connect_data_channels, parse_checksum, parse_storage,
-    winusb_adb, UsbMode, UsbModeGuard,
+    adb_command, connect_control, connect_data_channels, parse_checksum, winusb_adb, UsbMode,
+    UsbModeGuard,
 };
 
 const MAX_HISTORY_JOBS: usize = 50;
@@ -68,7 +69,7 @@ impl Default for AppConfig {
             streams: 2,
             usb_streams: 4,
             daemon_port: DEFAULT_PORT,
-            storage_type: "ssd".into(),
+            storage_type: "auto".into(),
             checksum_mode: "fast32".into(),
             token: String::new(),
             adb_device: String::new(),
@@ -142,7 +143,7 @@ impl AppConfig {
             }
         }
         if let Some(s) = val.get_str("storage_type") {
-            if parse_storage(s).is_ok() {
+            if StorageMode::parse(s).is_ok() {
                 self.storage_type = s.to_ascii_lowercase();
             }
         }
@@ -198,8 +199,16 @@ impl AppConfig {
         )
     }
 
+    pub fn parsed_storage_mode(&self) -> StorageMode {
+        StorageMode::parse(&self.storage_type).unwrap_or(StorageMode::Auto)
+    }
+
+    pub fn parsed_storage_for_path(&self, path: &Path) -> StorageType {
+        self.parsed_storage_mode().resolve(path)
+    }
+
     pub fn parsed_storage(&self) -> StorageType {
-        parse_storage(&self.storage_type).unwrap_or(StorageType::Ssd)
+        self.parsed_storage_for_path(Path::new(&self.last_local_dir))
     }
 
     pub fn parsed_checksum(&self) -> ChecksumMode {
@@ -1065,7 +1074,17 @@ impl AppState {
                     let all_sources: Vec<String> =
                         batch.iter().map(|(_, s)| s.clone()).collect();
                     let is_push = direction == TransferDirection::Push;
-                    let storage_type = cfg.parsed_storage();
+                    let storage_mode = cfg.parsed_storage_mode();
+                    let storage_type = if is_push {
+                        StorageType::Ssd
+                    } else {
+                        let resolved = storage_mode.resolve(Path::new(&dest));
+                        eprintln!(
+                            "batch PULL storage mode={} -> {resolved:?} (dest={dest})",
+                            storage_mode.as_str()
+                        );
+                        resolved
+                    };
                     let checksum_mode = cfg.parsed_checksum();
                     let overwrite = cfg.overwrite_existing;
                     let channel_addrs = cfg.parsed_channels();
@@ -1390,7 +1409,17 @@ fn run_transfer_job(
 ) -> Result<(), String> {
     let is_push = direction == TransferDirection::Push;
     let usb_mode = cfg.parsed_usb_mode();
-    let storage_type = cfg.parsed_storage();
+    let storage_mode = cfg.parsed_storage_mode();
+    let storage_type = if is_push {
+        StorageType::Ssd
+    } else {
+        let resolved = storage_mode.resolve(Path::new(&dest));
+        eprintln!(
+            "PULL storage mode={} -> {resolved:?} (dest={dest})",
+            storage_mode.as_str()
+        );
+        resolved
+    };
     let checksum_mode = cfg.parsed_checksum();
     let overwrite = cfg.overwrite_existing;
     let mut channel_addrs = cfg.parsed_channels();
