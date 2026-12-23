@@ -257,7 +257,7 @@ pub use imp::{
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::ffi::c_void;
     use std::fs::{self, File};
     use std::io::{self, Cursor, Read, Write};
@@ -267,7 +267,7 @@ mod imp {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex, OnceLock, RwLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -316,6 +316,16 @@ mod imp {
     const WIFI_REPLAY_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
     const META_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
     const USB_ACK_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Files up to 16 MiB are buffered in memory and written once directly to their final path.
+    const SMALL_FILE_MEM_THRESHOLD: u64 = 16 * 1024 * 1024;
+    /// Global cap across all concurrently in-flight in-memory files.
+    const SMALL_FILE_MEM_BUDGET: u64 = 128 * 1024 * 1024;
+    /// Only persist `.part.hfx` byte-range resume sidecars for files >= 256 MiB.
+    const RESUME_MIN_SIZE: u64 = 256 * 1024 * 1024;
+    /// Reorder window budget for HDD sequential chunk merging.
+    const HDD_REORDER_MEM_BUDGET: usize = 64 * 1024 * 1024;
+    /// Bounded queue depth for serialized HDD write jobs (SmallPack, <16 MiB files, empty files, dirs).
+    const HDD_JOB_QUEUE_DEPTH: usize = 64;
 
     // --- Win32 / WinUSB / SetupAPI / CryptoAPI FFI ---
     type Handle = *mut c_void;
@@ -2081,9 +2091,41 @@ mod imp {
     }
 
     // --- Shared Receiver File Table for decoupled PULL (USB writer + WiFi workers) ---
-    struct OpenFileEntry {
+    struct MemReservation {
+        used: Arc<AtomicU64>,
+        bytes: u64,
+    }
+
+    impl Drop for MemReservation {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+
+    struct MemBuffer {
+        data: Vec<u8>,
+        _reservation: MemReservation,
+    }
+
+    struct DiskBacking {
         file: RwLock<Option<File>>,
         part_path: PathBuf,
+        use_resume: bool,
+    }
+
+    enum EntryBacking {
+        Disk(DiskBacking),
+        Memory(Mutex<Option<MemBuffer>>),
+    }
+
+    enum MarkOutcome {
+        Incomplete,
+        DiskFinalized,
+        MemReady(MemBuffer),
+    }
+
+    struct OpenFileEntry {
+        backing: EntryBacking,
         final_path: PathBuf,
         rel_root: String,
         is_top_file: bool,
@@ -2095,24 +2137,52 @@ mod imp {
     }
 
     impl OpenFileEntry {
+        fn is_memory(&self) -> bool {
+            matches!(self.backing, EntryBacking::Memory(_))
+        }
+
         fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<bool> {
-            let guard = self.file.read().unwrap();
-            let Some(f) = guard.as_ref() else {
-                // Already finalized by another channel (harmless failover replay).
-                return Ok(false);
-            };
-            if !data.is_empty() {
-                write_at_win(f, offset, data)?;
+            match &self.backing {
+                EntryBacking::Disk(disk) => {
+                    let guard = disk.file.read().unwrap();
+                    let Some(f) = guard.as_ref() else {
+                        // Already finalized by another channel (harmless failover replay).
+                        return Ok(false);
+                    };
+                    if !data.is_empty() {
+                        write_at_win(f, offset, data)?;
+                    }
+                    Ok(true)
+                }
+                EntryBacking::Memory(mem_lock) => {
+                    let mut guard = mem_lock.lock().unwrap();
+                    let Some(buf) = guard.as_mut() else {
+                        return Ok(false);
+                    };
+                    if !data.is_empty() {
+                        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "chunk offset overflow")
+                        })?;
+                        if end > buf.data.len() as u64 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "chunk exceeds declared file size",
+                            ));
+                        }
+                        buf.data[offset as usize..end as usize].copy_from_slice(data);
+                    }
+                    Ok(true)
+                }
             }
-            Ok(true)
         }
 
         /// Marks `[offset, offset + len)` as completely received & checksum-verified.
-        /// Atomically closes handle, sets mtime, renames `.part` -> final, and removes `.part.hfx`
-        /// once `[0, total_size)` is fully covered.
-        fn mark_chunk_complete(&self, offset: u64, len: u64) -> io::Result<bool> {
+        /// For disk-backed files, closes handle, sets mtime, renames `.part` -> final, and cleans up
+        /// `.part.hfx` (when resume is enabled). For memory-backed files, returns the completed buffer
+        /// for a single direct write to the final path.
+        fn mark_chunk_complete(&self, offset: u64, len: u64) -> io::Result<MarkOutcome> {
             if len == 0 {
-                return Ok(false);
+                return Ok(MarkOutcome::Incomplete);
             }
             let complete = {
                 let mut ranges = self.ranges.lock().unwrap();
@@ -2122,46 +2192,66 @@ mod imp {
             if complete {
                 return self.finalize();
             }
-            let should_flush = {
-                let mut last = self.last_meta_flush.lock().unwrap();
-                if last.elapsed() >= META_FLUSH_INTERVAL {
-                    *last = Instant::now();
-                    true
-                } else {
-                    false
+            if let EntryBacking::Disk(disk) = &self.backing {
+                if disk.use_resume {
+                    let should_flush = {
+                        let mut last = self.last_meta_flush.lock().unwrap();
+                        if last.elapsed() >= META_FLUSH_INTERVAL {
+                            *last = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_flush {
+                        self.flush_meta();
+                    }
                 }
-            };
-            if should_flush {
-                self.flush_meta();
             }
-            Ok(false)
+            Ok(MarkOutcome::Incomplete)
         }
 
-        fn finalize(&self) -> io::Result<bool> {
+        fn finalize(&self) -> io::Result<MarkOutcome> {
             if self
                 .finalized
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_err()
             {
-                return Ok(false);
+                return Ok(MarkOutcome::Incomplete);
             }
-            {
-                let mut guard = self.file.write().unwrap();
-                if let Some(f) = guard.take() {
-                    set_file_mtime_fd(&f, self.mtime_ms);
-                    drop(f);
+            match &self.backing {
+                EntryBacking::Disk(disk) => {
+                    {
+                        let mut guard = disk.file.write().unwrap();
+                        if let Some(f) = guard.take() {
+                            set_file_mtime_fd(&f, self.mtime_ms);
+                            drop(f);
+                        }
+                    }
+                    if let Err(e) = fs::rename(&disk.part_path, &self.final_path) {
+                        self.finalized.store(false, Ordering::Release);
+                        return Err(e);
+                    }
+                    if disk.use_resume {
+                        cleanup_meta(&self.final_path);
+                    }
+                    Ok(MarkOutcome::DiskFinalized)
                 }
+                EntryBacking::Memory(mem_lock) => match mem_lock.lock().unwrap().take() {
+                    Some(buf) => Ok(MarkOutcome::MemReady(buf)),
+                    None => Ok(MarkOutcome::Incomplete),
+                },
             }
-            if let Err(e) = fs::rename(&self.part_path, &self.final_path) {
-                self.finalized.store(false, Ordering::Release);
-                return Err(e);
-            }
-            cleanup_meta(&self.final_path);
-            Ok(true)
         }
 
         fn flush_meta(&self) {
             if self.finalized.load(Ordering::Acquire) {
+                return;
+            }
+            let EntryBacking::Disk(disk) = &self.backing else {
+                return;
+            };
+            if !disk.use_resume {
                 return;
             }
             let snapshot: Vec<(u64, u64)> = self.ranges.lock().unwrap().ranges().to_vec();
@@ -2184,9 +2274,34 @@ mod imp {
         }
     }
 
+    fn write_file_direct(abs: &Path, mtime_ms: i64, data: &[u8]) -> io::Result<()> {
+        SharedFileTable::ensure_parent(abs)?;
+        let res = (|| -> io::Result<()> {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(abs)?;
+            if !data.is_empty() {
+                write_at_win(&f, 0, data)?;
+            }
+            set_file_mtime_fd(&f, mtime_ms);
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(abs);
+        }
+        res
+    }
+
     enum RegisterResult {
         Open,
         EmptyCreated,
+        AlreadyCompleted,
+    }
+
+    enum DiskOpenOutcome {
+        Ready(EntryBacking, IntervalSet),
         AlreadyCompleted,
     }
 
@@ -2194,6 +2309,7 @@ mod imp {
         dest_root: PathBuf,
         files: Mutex<HashMap<u32, Arc<OpenFileEntry>>>,
         completed_ids: Mutex<HashSet<u32>>,
+        mem_used: Arc<AtomicU64>,
     }
 
     impl SharedFileTable {
@@ -2202,6 +2318,31 @@ mod imp {
                 dest_root,
                 files: Mutex::new(HashMap::new()),
                 completed_ids: Mutex::new(HashSet::new()),
+                mem_used: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn try_reserve_mem(&self, bytes: u64) -> Option<MemReservation> {
+            let mut cur = self.mem_used.load(Ordering::Relaxed);
+            loop {
+                let next = cur.checked_add(bytes)?;
+                if next > SMALL_FILE_MEM_BUDGET {
+                    return None;
+                }
+                match self.mem_used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        return Some(MemReservation {
+                            used: Arc::clone(&self.mem_used),
+                            bytes,
+                        });
+                    }
+                    Err(actual) => cur = actual,
+                }
             }
         }
 
@@ -2218,6 +2359,7 @@ mod imp {
             &self,
             file_id: u32,
             meta: &FileMetaPayload,
+            hdd_writer: Option<&HddPullWriter>,
         ) -> io::Result<RegisterResult> {
             let abs = safe_join(&self.dest_root, &meta.rel_path)?;
             if self.completed_ids.lock().unwrap().contains(&file_id) {
@@ -2229,8 +2371,19 @@ mod imp {
                     return Ok(RegisterResult::Open);
                 }
             }
-            Self::ensure_parent(&abs)?;
             if meta.size == 0 {
+                let (rel_root_s, is_top_file) = super::split_rel_root(&meta.rel_path);
+                if let Some(hw) = hdd_writer {
+                    self.completed_ids.lock().unwrap().insert(file_id);
+                    hw.push_job(HddJob::EmptyFile {
+                        abs,
+                        mtime_ms: meta.mtime_ms,
+                        rel_root: rel_root_s.to_string(),
+                        is_top_file,
+                    })?;
+                    return Ok(RegisterResult::Open);
+                }
+                Self::ensure_parent(&abs)?;
                 let file = fs::OpenOptions::new()
                     .create(true)
                     .write(true)
@@ -2247,38 +2400,39 @@ mod imp {
             if guard.contains_key(&file_id) {
                 return Ok(RegisterResult::Open);
             }
-            let part = part_path(&abs);
-            let resumed = ResumeMeta::load_valid(&abs, meta.size, meta.mtime_ms);
-            let (file, initial_set) = if let Some(ranges) = resumed {
-                let set = IntervalSet::from_ranges(ranges);
-                if set.is_complete(meta.size) {
-                    fs::rename(&part, &abs)?;
-                    cleanup_meta(&abs);
-                    self.completed_ids.lock().unwrap().insert(file_id);
-                    return Ok(RegisterResult::AlreadyCompleted);
-                }
-                let f = fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .read(true)
-                    .truncate(false)
-                    .open(&part)?;
-                (f, set)
-            } else {
-                cleanup_meta(&abs);
-                let f = fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .read(true)
-                    .truncate(true)
-                    .open(&part)?;
-                f.set_len(meta.size)?;
-                (f, IntervalSet::new())
-            };
+
             let (rel_root_s, is_top_file) = super::split_rel_root(&meta.rel_path);
+            let (backing, initial_set) = if meta.size <= SMALL_FILE_MEM_THRESHOLD {
+                if let Some(reservation) = self.try_reserve_mem(meta.size) {
+                    (
+                        EntryBacking::Memory(Mutex::new(Some(MemBuffer {
+                            data: vec![0u8; meta.size as usize],
+                            _reservation: reservation,
+                        }))),
+                        IntervalSet::new(),
+                    )
+                } else {
+                    match Self::open_disk_backing(&abs, meta, false)? {
+                        DiskOpenOutcome::Ready(b, set) => (b, set),
+                        DiskOpenOutcome::AlreadyCompleted => {
+                            self.completed_ids.lock().unwrap().insert(file_id);
+                            return Ok(RegisterResult::AlreadyCompleted);
+                        }
+                    }
+                }
+            } else {
+                let use_resume = meta.size >= RESUME_MIN_SIZE;
+                match Self::open_disk_backing(&abs, meta, use_resume)? {
+                    DiskOpenOutcome::Ready(b, set) => (b, set),
+                    DiskOpenOutcome::AlreadyCompleted => {
+                        self.completed_ids.lock().unwrap().insert(file_id);
+                        return Ok(RegisterResult::AlreadyCompleted);
+                    }
+                }
+            };
+
             let entry = Arc::new(OpenFileEntry {
-                file: RwLock::new(Some(file)),
-                part_path: part,
+                backing,
                 final_path: abs,
                 rel_root: rel_root_s.to_string(),
                 is_top_file,
@@ -2290,6 +2444,59 @@ mod imp {
             });
             guard.insert(file_id, Arc::clone(&entry));
             Ok(RegisterResult::Open)
+        }
+
+        fn open_disk_backing(
+            abs: &Path,
+            meta: &FileMetaPayload,
+            use_resume: bool,
+        ) -> io::Result<DiskOpenOutcome> {
+            Self::ensure_parent(abs)?;
+            let part = part_path(abs);
+            let (file, initial_set) = if use_resume {
+                if let Some(ranges) = ResumeMeta::load_valid(abs, meta.size, meta.mtime_ms) {
+                    let set = IntervalSet::from_ranges(ranges);
+                    if set.is_complete(meta.size) {
+                        fs::rename(&part, abs)?;
+                        cleanup_meta(abs);
+                        return Ok(DiskOpenOutcome::AlreadyCompleted);
+                    }
+                    let f = fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .read(true)
+                        .truncate(false)
+                        .open(&part)?;
+                    (f, set)
+                } else {
+                    cleanup_meta(abs);
+                    let f = fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .read(true)
+                        .truncate(true)
+                        .open(&part)?;
+                    f.set_len(meta.size)?;
+                    (f, IntervalSet::new())
+                }
+            } else {
+                let f = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .read(true)
+                    .truncate(true)
+                    .open(&part)?;
+                f.set_len(meta.size)?;
+                (f, IntervalSet::new())
+            };
+            Ok(DiskOpenOutcome::Ready(
+                EntryBacking::Disk(DiskBacking {
+                    file: RwLock::new(Some(file)),
+                    part_path: part,
+                    use_resume,
+                }),
+                initial_set,
+            ))
         }
 
         fn get(&self, file_id: u32) -> Option<Arc<OpenFileEntry>> {
@@ -2318,6 +2525,291 @@ mod imp {
         }
     }
 
+    struct PendingHddChunk {
+        entry: Arc<OpenFileEntry>,
+        data: Vec<u8>,
+    }
+
+    enum HddJob {
+        DirectFile {
+            abs: PathBuf,
+            mtime_ms: i64,
+            data: Vec<u8>,
+            _reservation: Option<MemReservation>,
+            rel_root: String,
+            is_top_file: bool,
+            count_bytes: bool,
+        },
+        EmptyFile {
+            abs: PathBuf,
+            mtime_ms: i64,
+            rel_root: String,
+            is_top_file: bool,
+        },
+        CreateDir {
+            abs: PathBuf,
+            rel_root: String,
+        },
+    }
+
+    impl HddJob {
+        fn data_len(&self) -> usize {
+            match self {
+                Self::DirectFile { data, .. } => data.len(),
+                Self::EmptyFile { .. } | Self::CreateDir { .. } => 0,
+            }
+        }
+    }
+
+    struct HddState {
+        pending: BTreeMap<(u32, u64), PendingHddChunk>,
+        cursors: HashMap<u32, u64>,
+        pending_bytes: usize,
+        jobs: VecDeque<HddJob>,
+        jobs_bytes: usize,
+        done: bool,
+        error: Option<io::Error>,
+    }
+
+    struct HddPullWriter {
+        inner: Mutex<HddState>,
+        cv: Condvar,
+    }
+
+    impl HddPullWriter {
+        fn new() -> Self {
+            Self {
+                inner: Mutex::new(HddState {
+                    pending: BTreeMap::new(),
+                    cursors: HashMap::new(),
+                    pending_bytes: 0,
+                    jobs: VecDeque::new(),
+                    jobs_bytes: 0,
+                    done: false,
+                    error: None,
+                }),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn push_chunk(
+            &self,
+            file_id: u32,
+            offset: u64,
+            entry: Arc<OpenFileEntry>,
+            data: Vec<u8>,
+        ) -> io::Result<()> {
+            let len = data.len();
+            let mut st = self.inner.lock().unwrap();
+            while st.pending_bytes + len > HDD_REORDER_MEM_BUDGET
+                && !st.pending.is_empty()
+                && st.error.is_none()
+            {
+                st = self.cv.wait(st).unwrap();
+            }
+            if let Some(e) = &st.error {
+                return Err(io::Error::new(e.kind(), e.to_string()));
+            }
+            st.pending_bytes += len;
+            st.pending
+                .insert((file_id, offset), PendingHddChunk { entry, data });
+            self.cv.notify_all();
+            Ok(())
+        }
+
+        fn push_job(&self, job: HddJob) -> io::Result<()> {
+            let len = job.data_len();
+            let mut st = self.inner.lock().unwrap();
+            while (st.jobs.len() >= HDD_JOB_QUEUE_DEPTH
+                || (st.jobs_bytes + len > HDD_REORDER_MEM_BUDGET && !st.jobs.is_empty()))
+                && st.error.is_none()
+            {
+                st = self.cv.wait(st).unwrap();
+            }
+            if let Some(e) = &st.error {
+                return Err(io::Error::new(e.kind(), e.to_string()));
+            }
+            st.jobs_bytes += len;
+            st.jobs.push_back(job);
+            self.cv.notify_all();
+            Ok(())
+        }
+
+        fn finish(&self) {
+            let mut st = self.inner.lock().unwrap();
+            st.done = true;
+            self.cv.notify_all();
+        }
+
+        fn take_error(&self) -> Option<io::Error> {
+            self.inner.lock().unwrap().error.take()
+        }
+
+        fn record_error(&self, e: io::Error) {
+            let mut st = self.inner.lock().unwrap();
+            if st.error.is_none() {
+                st.error = Some(e);
+            }
+            self.cv.notify_all();
+        }
+
+        fn run_loop(
+            &self,
+            table: &SharedFileTable,
+            stats: &TransferStats,
+            batch_progress: Option<&super::BatchProgress>,
+        ) {
+            enum NextWork {
+                Chunk(u32, u64, PendingHddChunk),
+                Job(HddJob),
+            }
+
+            loop {
+                let next = {
+                    let mut st = self.inner.lock().unwrap();
+                    loop {
+                        if st.error.is_some() {
+                            break None;
+                        }
+                        // 1. Prefer exact sequential continuation of an already-open large file.
+                        let seq_key = st
+                            .pending
+                            .keys()
+                            .copied()
+                            .find(|(fid, off)| st.cursors.get(fid).copied().unwrap_or(0) == *off);
+                        if let Some(k) = seq_key {
+                            let chunk = st.pending.remove(&k).unwrap();
+                            st.pending_bytes = st.pending_bytes.saturating_sub(chunk.data.len());
+                            self.cv.notify_all();
+                            break Some(NextWork::Chunk(k.0, k.1, chunk));
+                        }
+                        // 2. Drain queued direct writes (SmallPack, completed <16 MiB files, empty files, dirs).
+                        if let Some(job) = st.jobs.pop_front() {
+                            st.jobs_bytes = st.jobs_bytes.saturating_sub(job.data_len());
+                            self.cv.notify_all();
+                            break Some(NextWork::Job(job));
+                        }
+                        // 3. Flush lowest pending chunk when closing or under reorder memory pressure.
+                        if st.done || st.pending_bytes >= HDD_REORDER_MEM_BUDGET * 3 / 4 {
+                            if let Some(k) = st.pending.keys().next().copied() {
+                                let chunk = st.pending.remove(&k).unwrap();
+                                st.pending_bytes =
+                                    st.pending_bytes.saturating_sub(chunk.data.len());
+                                self.cv.notify_all();
+                                break Some(NextWork::Chunk(k.0, k.1, chunk));
+                            }
+                        }
+                        if st.done {
+                            break None;
+                        }
+                        st = self.cv.wait(st).unwrap();
+                    }
+                };
+
+                let Some(work) = next else {
+                    break;
+                };
+                match work {
+                    NextWork::Chunk(fid, off, chunk) => {
+                        let len = chunk.data.len() as u64;
+                        if let Err(e) = chunk.entry.write_at(off, &chunk.data) {
+                            self.record_error(e);
+                            break;
+                        }
+                        match chunk.entry.mark_chunk_complete(off, len) {
+                            Ok(MarkOutcome::DiskFinalized) => {
+                                table.mark_completed(fid);
+                                stats.add_file();
+                                if let Some(bp) = batch_progress {
+                                    bp.record_file_done(
+                                        &chunk.entry.rel_root,
+                                        chunk.entry.is_top_file,
+                                    );
+                                }
+                                let mut st = self.inner.lock().unwrap();
+                                st.cursors.remove(&fid);
+                            }
+                            Ok(MarkOutcome::Incomplete) => {
+                                let mut st = self.inner.lock().unwrap();
+                                st.cursors.insert(fid, off + len);
+                            }
+                            Ok(MarkOutcome::MemReady(_)) => {}
+                            Err(e) => {
+                                self.record_error(e);
+                                break;
+                            }
+                        }
+                    }
+                    NextWork::Job(job) => match job {
+                        HddJob::DirectFile {
+                            abs,
+                            mtime_ms,
+                            data,
+                            _reservation,
+                            rel_root,
+                            is_top_file,
+                            count_bytes,
+                        } => {
+                            let sz = data.len() as u64;
+                            if let Err(e) = write_file_direct(&abs, mtime_ms, &data) {
+                                self.record_error(e);
+                                break;
+                            }
+                            drop(data);
+                            drop(_reservation);
+                            if count_bytes {
+                                stats.add_bytes(sz);
+                            }
+                            stats.add_file();
+                            if let Some(bp) = batch_progress {
+                                if count_bytes {
+                                    bp.record_bytes_and_file_done(&rel_root, sz, is_top_file);
+                                } else {
+                                    bp.record_file_done(&rel_root, is_top_file);
+                                }
+                            }
+                        }
+                        HddJob::EmptyFile {
+                            abs,
+                            mtime_ms,
+                            rel_root,
+                            is_top_file,
+                        } => {
+                            let res = (|| -> io::Result<()> {
+                                SharedFileTable::ensure_parent(&abs)?;
+                                let f = fs::OpenOptions::new()
+                                    .create(true)
+                                    .write(true)
+                                    .truncate(true)
+                                    .open(&abs)?;
+                                set_file_mtime_fd(&f, mtime_ms);
+                                Ok(())
+                            })();
+                            if let Err(e) = res {
+                                self.record_error(e);
+                                break;
+                            }
+                            stats.add_file();
+                            if let Some(bp) = batch_progress {
+                                bp.record_file_done(&rel_root, is_top_file);
+                            }
+                        }
+                        HddJob::CreateDir { abs, rel_root } => {
+                            if let Err(e) = fs::create_dir_all(&abs) {
+                                self.record_error(e);
+                                break;
+                            }
+                            stats.add_dir();
+                            if let Some(bp) = batch_progress {
+                                bp.record_dir(&rel_root);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
     fn write_at_win(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut cur = 0usize;
         while cur < data.len() {
@@ -2341,6 +2833,7 @@ mod imp {
         cur_off: u64,
         cur_hasher: Option<ChunkHasher32>,
         meta_acc: Vec<u8>,
+        hdd_chunk_buf: Vec<u8>,
         cur_entry: Option<Arc<OpenFileEntry>>,
         skip_chunk: bool,
         done: bool,
@@ -2356,6 +2849,7 @@ mod imp {
                 cur_off: 0,
                 cur_hasher: None,
                 meta_acc: Vec::new(),
+                hdd_chunk_buf: Vec::new(),
                 cur_entry: None,
                 skip_chunk: false,
                 done: false,
@@ -2366,6 +2860,7 @@ mod imp {
             &mut self,
             chunk: &[u8],
             table: &SharedFileTable,
+            hdd_writer: Option<&HddPullWriter>,
             channel_idx: usize,
             stats: &TransferStats,
             batch_progress: Option<&super::BatchProgress>,
@@ -2441,6 +2936,7 @@ mod imp {
                         self.cur_entry = table.get(hdr.file_id);
                         self.skip_chunk =
                             self.cur_entry.is_none() && table.is_completed(hdr.file_id);
+                        self.hdd_chunk_buf.clear();
                     }
                     self.cur_hdr = Some(hdr);
                 }
@@ -2493,7 +2989,16 @@ mod imp {
                                     if let Some(h) = self.cur_hasher.as_mut() {
                                         h.update(slice);
                                     }
-                                    let _ = entry.write_at(self.cur_off, slice)?;
+                                    if hdd_writer.is_some() && !entry.is_memory() {
+                                        if self.hdd_chunk_buf.is_empty()
+                                            && self.hdd_chunk_buf.capacity() < hdr.payload_len as usize
+                                        {
+                                            self.hdd_chunk_buf.reserve(hdr.payload_len as usize);
+                                        }
+                                        self.hdd_chunk_buf.extend_from_slice(slice);
+                                    } else {
+                                        let _ = entry.write_at(self.cur_off, slice)?;
+                                    }
                                     self.cur_off += take as u64;
                                     stats.channels[channel_idx]
                                         .record_chunk(take as u64, start.elapsed());
@@ -2530,7 +3035,7 @@ mod imp {
                     match hdr.frame_type {
                         FrameType::FileMeta => {
                             let meta = FileMetaPayload::decode(&self.meta_acc)?;
-                            match table.register_file(hdr.file_id, &meta)? {
+                            match table.register_file(hdr.file_id, &meta, hdd_writer)? {
                                 RegisterResult::EmptyCreated => {
                                     stats.add_file();
                                     if let Some(bp) = batch_progress {
@@ -2551,18 +3056,65 @@ mod imp {
                         FrameType::DataChunk => {
                             if !self.skip_chunk {
                                 if let Some(entry) = self.cur_entry.as_ref() {
-                                    if entry.mark_chunk_complete(
-                                        hdr.offset,
-                                        hdr.payload_len as u64,
-                                    )? {
-                                        table.mark_completed(hdr.file_id);
-                                        stats.add_file();
-                                        if let Some(bp) = batch_progress {
-                                            bp.record_file_done(&entry.rel_root, entry.is_top_file);
+                                    if let (Some(hw), false) = (hdd_writer, entry.is_memory()) {
+                                        let chunk_data = std::mem::take(&mut self.hdd_chunk_buf);
+                                        if !chunk_data.is_empty() {
+                                            hw.push_chunk(
+                                                hdr.file_id,
+                                                hdr.offset,
+                                                Arc::clone(entry),
+                                                chunk_data,
+                                            )?;
+                                        }
+                                    } else {
+                                        match entry.mark_chunk_complete(
+                                            hdr.offset,
+                                            hdr.payload_len as u64,
+                                        )? {
+                                            MarkOutcome::DiskFinalized => {
+                                                table.mark_completed(hdr.file_id);
+                                                stats.add_file();
+                                                if let Some(bp) = batch_progress {
+                                                    bp.record_file_done(
+                                                        &entry.rel_root,
+                                                        entry.is_top_file,
+                                                    );
+                                                }
+                                            }
+                                            MarkOutcome::MemReady(mem) => {
+                                                table.mark_completed(hdr.file_id);
+                                                if let Some(hw) = hdd_writer {
+                                                    hw.push_job(HddJob::DirectFile {
+                                                        abs: entry.final_path.clone(),
+                                                        mtime_ms: entry.mtime_ms,
+                                                        data: mem.data,
+                                                        _reservation: Some(mem._reservation),
+                                                        rel_root: entry.rel_root.clone(),
+                                                        is_top_file: entry.is_top_file,
+                                                        count_bytes: false,
+                                                    })?;
+                                                } else {
+                                                    write_file_direct(
+                                                        &entry.final_path,
+                                                        entry.mtime_ms,
+                                                        &mem.data,
+                                                    )?;
+                                                    drop(mem);
+                                                    stats.add_file();
+                                                    if let Some(bp) = batch_progress {
+                                                        bp.record_file_done(
+                                                            &entry.rel_root,
+                                                            entry.is_top_file,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            MarkOutcome::Incomplete => {}
                                         }
                                     }
                                 }
                             }
+                            self.hdd_chunk_buf.clear();
                         }
                         FrameType::DirBatch => {
                             let mut cur = Cursor::new(&self.meta_acc);
@@ -2577,11 +3129,19 @@ mod imp {
                                 let _mode = u32::from_le_bytes(hdr_b[8..12].try_into().unwrap());
                                 let rel = hybridfilexfer_core::protocol::read_str_u32(&mut cur)?;
                                 let abs = safe_join(&table.dest_root, &rel)?;
-                                fs::create_dir_all(abs)?;
-                                stats.add_dir();
-                                if let Some(bp) = batch_progress {
+                                if let Some(hw) = hdd_writer {
                                     let (root, _) = super::split_rel_root(&rel);
-                                    bp.record_dir(root);
+                                    hw.push_job(HddJob::CreateDir {
+                                        abs,
+                                        rel_root: root.to_string(),
+                                    })?;
+                                } else {
+                                    fs::create_dir_all(abs)?;
+                                    stats.add_dir();
+                                    if let Some(bp) = batch_progress {
+                                        let (root, _) = super::split_rel_root(&rel);
+                                        bp.record_dir(root);
+                                    }
                                 }
                             }
                             self.meta_acc.clear();
@@ -2614,23 +3174,24 @@ mod imp {
                                     cur.read_exact(&mut fdata)?;
                                 }
                                 let abs = safe_join(&table.dest_root, &rel)?;
-                                SharedFileTable::ensure_parent(&abs)?;
-                                let part = part_path(&abs);
-                                {
-                                    let f = fs::OpenOptions::new()
-                                        .write(true)
-                                        .create(true)
-                                        .truncate(true)
-                                        .open(&part)?;
-                                    write_at_win(&f, 0, &fdata)?;
-                                    set_file_mtime_fd(&f, mtime_ms);
-                                }
-                                fs::rename(&part, &abs)?;
-                                stats.add_bytes(sz as u64);
-                                stats.add_file();
-                                if let Some(bp) = batch_progress {
-                                    let (root, is_top) = super::split_rel_root(&rel);
-                                    bp.record_bytes_and_file_done(root, sz as u64, is_top);
+                                let (root, is_top) = super::split_rel_root(&rel);
+                                if let Some(hw) = hdd_writer {
+                                    hw.push_job(HddJob::DirectFile {
+                                        abs,
+                                        mtime_ms,
+                                        data: fdata,
+                                        _reservation: None,
+                                        rel_root: root.to_string(),
+                                        is_top_file: is_top,
+                                        count_bytes: true,
+                                    })?;
+                                } else {
+                                    write_file_direct(&abs, mtime_ms, &fdata)?;
+                                    stats.add_bytes(sz as u64);
+                                    stats.add_file();
+                                    if let Some(bp) = batch_progress {
+                                        bp.record_bytes_and_file_done(root, sz as u64, is_top);
+                                    }
                                 }
                             }
                             self.meta_acc.clear();
@@ -3266,6 +3827,7 @@ mod imp {
                 &usb_remote_ids,
                 wifi_chans,
                 PathBuf::from(dest),
+                storage_type,
                 Arc::clone(&stats),
                 cancel.clone(),
                 batch_progress.clone(),
@@ -3405,12 +3967,28 @@ mod imp {
         usb_remote_ids: &[u32],
         wifi_chans: Vec<(String, TcpStream)>,
         dest_root: PathBuf,
+        storage_type: StorageType,
         stats: Arc<TransferStats>,
         cancel: Option<Arc<AtomicBool>>,
         batch_progress: Option<Arc<super::BatchProgress>>,
     ) -> io::Result<()> {
         let usb_streams = usb_remote_ids.len();
         let table = Arc::new(SharedFileTable::new(dest_root));
+        let hdd_writer = if storage_type == StorageType::Hdd {
+            Some(Arc::new(HddPullWriter::new()))
+        } else {
+            None
+        };
+        let hdd_handle = hdd_writer.as_ref().map(|hw| {
+            let hw_c = Arc::clone(hw);
+            let tbl_c = Arc::clone(&table);
+            let st_c = Arc::clone(&stats);
+            let bp_c = batch_progress.clone();
+            thread::Builder::new()
+                .name("hfx-hdd-writer".into())
+                .spawn(move || hw_c.run_loop(&tbl_c, &st_c, bp_c.as_deref()))
+                .expect("spawn hfx-hdd-writer")
+        });
         let wifi_shutdown: Vec<TcpStream> = wifi_chans
             .iter()
             .filter_map(|(_, s)| s.try_clone().ok())
@@ -3672,6 +4250,7 @@ mod imp {
             let free_tx_writer = free_tx.clone();
             let cancel_writer = cancel.clone();
             let bp_writer = batch_progress.clone();
+            let hw_writer = hdd_writer.clone();
             let wh = thread::Builder::new()
                 .name(format!("hfx-winusb-w{s_idx}"))
                 .spawn(move || -> io::Result<()> {
@@ -3692,6 +4271,7 @@ mod imp {
                                     if let Err(e) = parser.feed(
                                         &buf,
                                         &table_usb,
+                                        hw_writer.as_deref(),
                                         stream_idx,
                                         &stats_usb,
                                         bp_writer.as_deref(),
@@ -3729,6 +4309,7 @@ mod imp {
             let clean_eos_wifi = Arc::clone(&clean_eos_count);
             let done_ok_wifi = Arc::clone(&remote_done_ok);
             let bp_wifi = batch_progress.clone();
+            let hw_wifi = hdd_writer.clone();
             let h = thread::spawn(move || -> (Option<io::Error>, bool) {
                 configure_data_timeouts(&stream);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -3786,7 +4367,14 @@ mod imp {
                     if n == 0 {
                         break;
                     }
-                    if let Err(e) = parser.feed(&tmp[..n], &tbl, ch_idx, &st, bp_wifi.as_deref()) {
+                    if let Err(e) = parser.feed(
+                        &tmp[..n],
+                        &tbl,
+                        hw_wifi.as_deref(),
+                        ch_idx,
+                        &st,
+                        bp_wifi.as_deref(),
+                    ) {
                         return (Some(e), true);
                     }
                 }
@@ -3820,6 +4408,12 @@ mod imp {
                 }
             }
         }
+        if let Some(hw) = &hdd_writer {
+            hw.finish();
+        }
+        if let Some(hh) = hdd_handle {
+            let _ = hh.join();
+        }
         watcher_done.store(true, Ordering::Relaxed);
         if let Some(wh) = watcher_handle {
             let _ = wh.join();
@@ -3840,6 +4434,11 @@ mod imp {
         w_res?;
         if let Some(e) = wifi_fatal_err {
             return Err(e);
+        }
+        if let Some(hw) = hdd_writer {
+            if let Some(e) = hw.take_error() {
+                return Err(e);
+            }
         }
         if let Some(msg) = remote_err.lock().unwrap().take() {
             return Err(io::Error::new(io::ErrorKind::Other, format!("remote error: {msg}")));
@@ -4946,5 +5545,183 @@ mod imp {
             io::ErrorKind::BrokenPipe,
             "all PUSH channels stopped before completion",
         ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let p = std::env::temp_dir().join(format!("hfx-winusb-test-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+
+        #[test]
+        fn small_file_uses_memory_and_direct_write_without_part_or_meta() {
+            let base = temp_dir("mem-direct");
+            let table = SharedFileTable::new(base.clone());
+            let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+            let meta = FileMetaPayload {
+                rel_path: "sub/hello.bin".into(),
+                size: payload.len() as u64,
+                mtime_ms: 1_700_000_000_000,
+                mode: 0o644,
+            };
+            assert!(matches!(
+                table.register_file(1, &meta, None).unwrap(),
+                RegisterResult::Open
+            ));
+            let entry = table.get(1).unwrap();
+            assert!(entry.is_memory());
+            assert_eq!(table.mem_used.load(Ordering::Relaxed), payload.len() as u64);
+
+            let final_p = base.join("sub").join("hello.bin");
+            // While incomplete, nothing should be created on disk.
+            entry.write_at(5_000, &payload[5_000..]).unwrap();
+            assert!(matches!(
+                entry.mark_chunk_complete(5_000, 5_000).unwrap(),
+                MarkOutcome::Incomplete
+            ));
+            assert!(!final_p.exists());
+            assert!(!part_path(&final_p).exists());
+            assert!(!meta_path(&final_p).exists());
+
+            // Completing out of order returns the full buffer and releases budget on drop.
+            entry.write_at(0, &payload[..5_000]).unwrap();
+            match entry.mark_chunk_complete(0, 5_000).unwrap() {
+                MarkOutcome::MemReady(mem) => {
+                    write_file_direct(&entry.final_path, entry.mtime_ms, &mem.data).unwrap();
+                }
+                _ => panic!("expected MemReady"),
+            }
+            table.mark_completed(1);
+            drop(entry);
+            assert_eq!(table.mem_used.load(Ordering::Relaxed), 0);
+            assert_eq!(fs::read(&final_p).unwrap(), payload);
+            assert!(!part_path(&final_p).exists());
+            assert!(!meta_path(&final_p).exists());
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn budget_full_falls_back_to_disk_without_resume_meta() {
+            let base = temp_dir("mem-fallback");
+            let table = SharedFileTable::new(base.clone());
+            // Saturate budget so next small file must spill to disk backing.
+            table.mem_used.store(SMALL_FILE_MEM_BUDGET, Ordering::Relaxed);
+            let payload = vec![0xABu8; 4096];
+            let meta = FileMetaPayload {
+                rel_path: "spill.bin".into(),
+                size: payload.len() as u64,
+                mtime_ms: 1_700_000_000_000,
+                mode: 0o644,
+            };
+            table.register_file(7, &meta, None).unwrap();
+            let entry = table.get(7).unwrap();
+            assert!(!entry.is_memory());
+            let final_p = base.join("spill.bin");
+            assert!(part_path(&final_p).exists());
+            entry.write_at(0, &payload).unwrap();
+            assert!(matches!(
+                entry.mark_chunk_complete(0, payload.len() as u64).unwrap(),
+                MarkOutcome::DiskFinalized
+            ));
+            table.mark_completed(7);
+            assert_eq!(fs::read(&final_p).unwrap(), payload);
+            assert!(!part_path(&final_p).exists());
+            assert!(!meta_path(&final_p).exists());
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn hdd_writer_handles_out_of_order_chunks_and_small_pack_direct_writes() {
+            let base = temp_dir("hdd-writer");
+            let table = Arc::new(SharedFileTable::new(base.clone()));
+            let stats = Arc::new(TransferStats::new(vec!["usb0".into()]));
+            let hw = Arc::new(HddPullWriter::new());
+            let hw_t = Arc::clone(&hw);
+            let tbl_t = Arc::clone(&table);
+            let st_t = Arc::clone(&stats);
+            let handle = thread::spawn(move || hw_t.run_loop(&tbl_t, &st_t, None));
+
+            // 1. Create dir + empty file via HddPullWriter.
+            let dir_p = base.join("emptydir");
+            hw.push_job(HddJob::CreateDir {
+                abs: dir_p.clone(),
+                rel_root: "emptydir".into(),
+            })
+            .unwrap();
+            let empty_meta = FileMetaPayload {
+                rel_path: "emptydir/zero.txt".into(),
+                size: 0,
+                mtime_ms: 1_700_000_000_000,
+                mode: 0o644,
+            };
+            table.register_file(2, &empty_meta, Some(&hw)).unwrap();
+
+            // 2. Out-of-order disk-backed file (>16 MiB) written through HddPullWriter.
+            let big_size = SMALL_FILE_MEM_THRESHOLD + 8192;
+            let big_meta = FileMetaPayload {
+                rel_path: "big.bin".into(),
+                size: big_size,
+                mtime_ms: 1_700_000_000_000,
+                mode: 0o644,
+            };
+            table.register_file(3, &big_meta, Some(&hw)).unwrap();
+            let big_entry = table.get(3).unwrap();
+            assert!(!big_entry.is_memory());
+            let mid = big_size / 2;
+            let c1 = vec![0x11u8; mid as usize];
+            let c2 = vec![0x22u8; (big_size - mid) as usize];
+            hw.push_chunk(3, mid, Arc::clone(&big_entry), c2).unwrap();
+            hw.push_chunk(3, 0, Arc::clone(&big_entry), c1).unwrap();
+
+            // 3. SmallPack frame parsed through HfxStreamParser into HddPullWriter.
+            let mut pack = Vec::new();
+            pack.extend_from_slice(&1u32.to_le_bytes()); // count=1
+            let sp_data = b"hello small pack!";
+            pack.extend_from_slice(&(sp_data.len() as u32).to_le_bytes());
+            pack.extend_from_slice(&1_700_000_000_000i64.to_le_bytes());
+            pack.extend_from_slice(&0o644u32.to_le_bytes());
+            hybridfilexfer_core::protocol::put_str_u32(&mut pack, "sp/note.txt").unwrap();
+            pack.extend_from_slice(sp_data);
+            let hdr = DataFrameHeader::new(
+                FrameType::SmallPack,
+                FLAG_HAS_CHECKSUM,
+                0,
+                0,
+                pack.len() as u32,
+                fast_checksum32(&pack),
+            )
+            .encode();
+            let mut wire = Vec::with_capacity(hdr.len() + pack.len());
+            wire.extend_from_slice(&hdr);
+            wire.extend_from_slice(&pack);
+            let mut parser = HfxStreamParser::new();
+            parser
+                .feed(&wire, &table, Some(&hw), 0, &stats, None)
+                .unwrap();
+
+            hw.finish();
+            handle.join().unwrap();
+            assert!(hw.take_error().is_none());
+            assert!(dir_p.is_dir());
+            assert_eq!(fs::read(base.join("emptydir/zero.txt")).unwrap().len(), 0);
+            assert_eq!(fs::read(base.join("sp/note.txt")).unwrap(), sp_data);
+            assert!(!part_path(&base.join("sp/note.txt")).exists());
+            let big_got = fs::read(base.join("big.bin")).unwrap();
+            assert_eq!(big_got.len() as u64, big_size);
+            assert!(big_got[..mid as usize].iter().all(|&b| b == 0x11));
+            assert!(big_got[mid as usize..].iter().all(|&b| b == 0x22));
+            assert!(!part_path(&base.join("big.bin")).exists());
+            assert!(!meta_path(&base.join("big.bin")).exists());
+            assert!(!table.has_incomplete_files());
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }
